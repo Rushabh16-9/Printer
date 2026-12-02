@@ -21,6 +21,8 @@ const server = http.createServer(app);
 const io = new Server(server, {
   cors: { origin: "*", methods: ["GET", "POST"] },
   maxHttpBufferSize: 100 * 1024 * 1024,
+  pingInterval: 20000,
+  pingTimeout: 60000,
 });
 
 const PORT = process.env.PORT || 4000;
@@ -265,8 +267,9 @@ app.post("/api/print-job", express.json(), (req, res) => {
   }
   const agentId = agentInfo.id;
   const agentSocket = io.sockets.sockets.get(agentInfo.socketId);
+  const pq = getPrinterQueue(agentId);
 
-  if (!agentSocket) {
+  if (!agentSocket && !pq.offlineTimer) {
     agents.delete(agentId);
     broadcastQueueState(agentId);
     return res.status(503).json({ success: false, error: "Print agent disconnected. Please try again." });
@@ -274,7 +277,6 @@ app.post("/api/print-job", express.json(), (req, res) => {
 
   const isColor = color !== false && color !== "false";
   const numCopies = Math.min(Math.max(parseInt(copies) || 1, 1), 20);
-  const pq = getPrinterQueue(agentId);
 
   const job = {
     fileId,
@@ -370,6 +372,7 @@ app.post("/api/cancel", express.json(), async (req, res) => {
 // --- Socket.IO ----------------------------------------------------------------
 io.on("connection", (socket) => {
   console.log("[WS] New connection: " + socket.id);
+  socket.emit("agents:update", { agents: getAgentSummaries() });
 
   socket.on("job:subscribe", (data) => {
     const fileId = data && data.fileId;
@@ -396,6 +399,10 @@ io.on("connection", (socket) => {
     console.log('[WS] Agent registered: "' + name + '" (' + id + ')');
 
     const pq = getPrinterQueue(id);
+    if (pq.offlineTimer) {
+      clearTimeout(pq.offlineTimer);
+      pq.offlineTimer = null;
+    }
     if (pq.disconnectTimer) {
       clearTimeout(pq.disconnectTimer);
       pq.disconnectTimer = null;
@@ -437,33 +444,52 @@ io.on("connection", (socket) => {
 
   socket.on("disconnect", (reason) => {
     const agentId = socket.data.agentId;
-    if (agentId) {
-      const agent = agents.get(agentId);
-      agents.delete(agentId);
-      console.log('[WS] Agent disconnected: "' + (agent && agent.name) + '" - ' + reason);
+    if (!agentId) return;
 
-      const pq = getPrinterQueue(agentId);
-      if (pq.activeJob) {
-        finalizeActiveJob(agentId, "failed", "Print agent disconnected during printing. Please try again.");
-      }
+    const current = agents.get(agentId);
+    // Ignore disconnect from an older/replaced socket so it never deletes the active connection
+    if (!current || current.socketId !== socket.id) {
+      console.log('[WS] Ignored stale socket disconnect for agent ' + agentId + ' (' + reason + ')');
+      return;
+    }
 
-      if (pq.queue.length > 0 && !pq.disconnectTimer) {
-        pq.disconnectTimer = setTimeout(() => {
-          pq.disconnectTimer = null;
-          if (!agents.has(agentId) && pq.queue.length > 0) {
-            while (pq.queue.length > 0) {
-              const qJob = pq.queue.shift();
-              qJob.status = "failed";
-              qJob.message = "Printer agent stayed disconnected. Please try again.";
-              qJob.finishedAt = Date.now();
-              qJob.buffer = null;
-              emitJobUpdate(qJob);
-            }
+    console.log('[WS] Agent socket disconnected: "' + current.name + '" - ' + reason + ' (waiting for reconnect)');
+    const pq = getPrinterQueue(agentId);
+    const disconnectedSocketId = socket.id;
+
+    // 10s grace period before marking agent offline (avoids false "offline" on brief proxy blips)
+    if (!pq.offlineTimer) {
+      pq.offlineTimer = setTimeout(() => {
+        pq.offlineTimer = null;
+        const latest = agents.get(agentId);
+        if (latest && latest.socketId === disconnectedSocketId) {
+          agents.delete(agentId);
+          console.log('[WS] Agent marked offline after grace period: "' + latest.name + '"');
+          io.emit("agents:update", { agents: getAgentSummaries() });
+        }
+      }, 10000);
+    }
+
+    // 30s grace period before failing active/queued jobs
+    if ((pq.activeJob || pq.queue.length > 0) && !pq.disconnectTimer) {
+      pq.disconnectTimer = setTimeout(() => {
+        pq.disconnectTimer = null;
+        const latest = agents.get(agentId);
+        if (!latest || latest.socketId === disconnectedSocketId) {
+          if (pq.activeJob) {
+            finalizeActiveJob(agentId, "failed", "Print agent stayed disconnected during printing. Please try again.");
           }
-        }, 30000);
-      }
-
-      io.emit("agents:update", { agents: getAgentSummaries() });
+          while (pq.queue.length > 0) {
+            const qJob = pq.queue.shift();
+            qJob.status = "failed";
+            qJob.message = "Printer agent stayed disconnected. Please try again.";
+            qJob.finishedAt = Date.now();
+            qJob.buffer = null;
+            emitJobUpdate(qJob);
+          }
+          io.emit("agents:update", { agents: getAgentSummaries() });
+        }
+      }, 30000);
     }
   });
 });

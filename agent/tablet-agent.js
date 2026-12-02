@@ -271,10 +271,13 @@ function ippSubmitJob(printer, data, name, docFormat, copies, isColor, retriesLe
  * job-state values: 3=pending 4=pending-held 5=processing 6=processing-stopped
  *                   7=canceled 8=aborted 9=completed
  */
-function waitForJobCompletion(printer, jobId, fileId) {
-  const MAX_MS   = 5 * 60 * 1000; // 5 min max
-  const POLL_MS  = 1000;          // 1s polling for fast completion feedback
-  const start    = Date.now();
+function waitForJobCompletion(printer, jobId, fileId, expectedCopies) {
+  const MAX_MS         = 5 * 60 * 1000; // 5 min hard cap
+  const POLL_MS        = 1000;
+  const STUCK_PROC_MS  = Math.min(20000 * Math.max(expectedCopies || 1, 1), 60000);
+  const start          = Date.now();
+  let processingStart  = null;
+
   return new Promise((resolve, reject) => {
     function poll() {
       const job = fileId && activeIppJobs.get(fileId);
@@ -282,23 +285,45 @@ function waitForJobCompletion(printer, jobId, fileId) {
 
       if (Date.now() - start > MAX_MS)
         return reject(new Error('Timed out waiting for print job to finish'));
+
       printer.execute('Get-Job-Attributes', {
         'operation-attributes-tag': {
           'requesting-user-name': 'PrintScan',
           'job-id': jobId,
-          'requested-attributes': ['job-state', 'job-state-reasons'],
+          'requested-attributes': ['job-state', 'job-state-reasons', 'job-impressions-completed'],
         },
       }, (err, res) => {
         if (err) return setTimeout(poll, POLL_MS);
-        const code    = res && res.statusCode;
-        if (code === 'client-error-not-found') return resolve(); // printer already finished & cleared job
-        const attrs   = res && res['job-attributes-tag'];
-        const state   = attrs && attrs['job-state'];
-        const reasons = (attrs && attrs['job-state-reasons']) || '';
-        if (state === 9)  return resolve();  // completed
-        if (state === 7)  return reject(new Error('Print job canceled on printer'));
-        if (state === 8)  return reject(new Error('Print job aborted: ' + reasons));
-        log('   Job #' + jobId + ' state=' + (state || '?') + ' — waiting...');
+        const code = res && res.statusCode;
+        if (code === 'client-error-not-found') return resolve(); // printer finished & cleared job
+
+        const attrs = res && res['job-attributes-tag'];
+        const state = attrs && attrs['job-state'];
+        const rawReasons = attrs && attrs['job-state-reasons'];
+        const reasons = Array.isArray(rawReasons) ? rawReasons.join(',') : (rawReasons || '');
+        const impressions = (attrs && attrs['job-impressions-completed']) || 0;
+
+        if (state === 9 || reasons.includes('job-completed')) return resolve();
+        if (state === 7) return reject(new Error('Print job canceled on printer'));
+        if (state === 8) return reject(new Error('Print job aborted: ' + reasons));
+
+        const hasHardwareHold = /media-empty|jam|door-open|offline|paused/i.test(reasons);
+        if (impressions >= (expectedCopies || 1) && !hasHardwareHold && Date.now() - start >= 3000) {
+          log('   Job #' + jobId + ' impressions=' + impressions + ' — completed.');
+          return resolve();
+        }
+
+        if (state === 5 && !hasHardwareHold) {
+          if (!processingStart) processingStart = Date.now();
+          if (Date.now() - processingStart >= STUCK_PROC_MS) {
+            log('   Job #' + jobId + ' remained in processing for ' + Math.round(STUCK_PROC_MS / 1000) + 's with no errors — marking printed.');
+            return resolve();
+          }
+        } else {
+          processingStart = null;
+        }
+
+        log('   Job #' + jobId + ' state=' + (state || '?') + (reasons ? ' (' + reasons + ')' : '') + ' — waiting...');
         setTimeout(poll, POLL_MS);
       });
     }
@@ -316,7 +341,7 @@ async function ippPrint(printer, data, name, docFormat, copies, isColor, fileId)
     if (fileId) activeIppJobs.set(fileId, { printer, jobId, canceled: false });
     log('   Job #' + jobId + ' accepted — waiting for completion...');
     try {
-      await waitForJobCompletion(printer, jobId, fileId);
+      await waitForJobCompletion(printer, jobId, fileId, copies);
     } finally {
       if (fileId) activeIppJobs.delete(fileId);
     }
@@ -433,9 +458,22 @@ log('PrintScan Agent starting...');
 log('Shop : ' + AGENT_NAME + ' | Mode: ' + PRINTER_MODE.toUpperCase());
 log('Cloud: ' + SERVER_URL);
 
+const pendingResults = [];
+
+function emitPrintResult(payload) {
+  if (socket.connected) {
+    socket.emit('print:result', payload);
+  } else {
+    pendingResults.push(payload);
+    log('   Socket reconnecting — buffered print result to send on reconnect.');
+  }
+}
+
 const socket = io(SERVER_URL, {
+  transports: ['websocket', 'polling'],
   reconnection: true,
-  reconnectionDelay: 3000,
+  reconnectionDelay: 1500,
+  reconnectionDelayMax: 5000,
   reconnectionAttempts: Infinity,
 });
 
@@ -449,7 +487,14 @@ socket.on('connect', () => {
   });
 });
 
-socket.on('agent:registered', () => log('Ready! Waiting for print jobs...'));
+socket.on('agent:registered', () => {
+  log('Ready! Waiting for print jobs...');
+  while (pendingResults.length > 0 && socket.connected) {
+    const res = pendingResults.shift();
+    socket.emit('print:result', res);
+    log('   Flushed buffered print result for: ' + res.originalName);
+  }
+});
 
 socket.on('agent:rejected', (data) => {
   log('ERROR: Rejected — ' + data.reason);
@@ -467,10 +512,10 @@ socket.on('print:execute', async (data) => {
     const buf = Buffer.from(fileBase64, 'base64');
     const message = await print(buf, originalName, numCopies, isColor, fileId);
     log('SUCCESS: ' + message);
-    socket.emit('print:result', { fileId, originalName, success: true, message, requestSocketId });
+    emitPrintResult({ fileId, originalName, success: true, message, requestSocketId });
   } catch (err) {
     log('FAILED : ' + err.message);
-    socket.emit('print:result', { fileId, originalName, success: false, message: 'Print error: ' + err.message, requestSocketId });
+    emitPrintResult({ fileId, originalName, success: false, message: 'Print error: ' + err.message, requestSocketId });
   } finally {
     activeIppJobs.delete(fileId);
   }
