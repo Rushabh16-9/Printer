@@ -51,6 +51,12 @@ if (fs.existsSync(ID_FILE)) {
 
 const TEMP_DIR = path.join(__dirname, 'temp');
 if (!fs.existsSync(TEMP_DIR)) fs.mkdirSync(TEMP_DIR, { recursive: true });
+// Wipe any leftover temp files from an earlier crash
+try {
+  for (const f of fs.readdirSync(TEMP_DIR)) {
+    try { fs.unlinkSync(path.join(TEMP_DIR, f)); } catch(_) {}
+  }
+} catch(_) {}
 
 const LOG_DIR = path.join(__dirname, 'logs');
 if (!fs.existsSync(LOG_DIR)) fs.mkdirSync(LOG_DIR, { recursive: true });
@@ -58,6 +64,7 @@ if (!fs.existsSync(LOG_DIR)) fs.mkdirSync(LOG_DIR, { recursive: true });
 // Active IPP jobs: fileId -> { printer, jobId, canceled }
 // Used to cancel a specific job on demand.
 const activeIppJobs = new Map();
+const supportedFormatsCache = new Map();
 
 function log(msg) {
   const line = '[' + new Date().toLocaleTimeString() + '] ' + msg;
@@ -65,29 +72,47 @@ function log(msg) {
   try { fs.appendFileSync(path.join(LOG_DIR, 'agent.log'), line + '\n'); } catch(_) {}
 }
 
-async function imageToPdfBuffer(imgBuf, ext) {
+async function imageToPdfBuffer(imgBuf, ext, fitA4) {
   const { PDFDocument } = require('pdf-lib');
   const doc = await PDFDocument.create();
   const image = ext === '.png' ? await doc.embedPng(imgBuf) : await doc.embedJpg(imgBuf);
-  const page = doc.addPage([image.width, image.height]);
-  page.drawImage(image, { x: 0, y: 0, width: image.width, height: image.height });
+  if (fitA4) {
+    const isLandscape = image.width > image.height;
+    const pageW = isLandscape ? 842 : 595;
+    const pageH = isLandscape ? 595 : 842;
+    const scale = Math.min(pageW / image.width, pageH / image.height);
+    const drawW = image.width * scale;
+    const drawH = image.height * scale;
+    const page = doc.addPage([pageW, pageH]);
+    page.drawImage(image, {
+      x: (pageW - drawW) / 2,
+      y: (pageH - drawH) / 2,
+      width: drawW,
+      height: drawH,
+    });
+  } else {
+    const page = doc.addPage([image.width, image.height]);
+    page.drawImage(image, { x: 0, y: 0, width: image.width, height: image.height });
+  }
   return Buffer.from(await doc.save());
 }
 
 /**
  * Convert a PDF buffer to an array of JPEG page buffers using ghostscript.
+ * Uses true grayscale (jpeggray) when isColor is false so colour printers cannot ignore B&W.
  * Requires: pkg install ghostscript  (on Termux)
  */
-async function pdfToJpegBuffers(pdfBuf) {
-  const tmpId = Date.now();
+async function pdfToJpegBuffers(pdfBuf, isColor) {
+  const tmpId = Date.now() + '_' + Math.floor(Math.random() * 10000);
   const pdfPath  = path.join(TEMP_DIR, 'gs_in_'  + tmpId + '.pdf');
   const outGlob  = 'gs_out_' + tmpId + '_';
   const outPatt  = path.join(TEMP_DIR, outGlob + '%04d.jpg');
+  const device   = isColor ? 'jpeg' : 'jpeggray';
   fs.writeFileSync(pdfPath, pdfBuf);
   try {
     await new Promise((resolve, reject) => {
       exec(
-        'gs -dNOPAUSE -dBATCH -sDEVICE=jpeg -r150 -dJPEGQ=90 "-sOutputFile=' + outPatt + '" "' + pdfPath + '"',
+        'gs -dNOPAUSE -dBATCH -sDEVICE=' + device + ' -r150 -dJPEGQ=80 "-sOutputFile=' + outPatt + '" "' + pdfPath + '"',
         { timeout: 120000 },
         (err, _, stderr) => {
           if (err) return reject(new Error(
@@ -114,6 +139,30 @@ async function pdfToJpegBuffers(pdfBuf) {
 }
 
 /**
+ * For B&W images or large camera images (>500 KB), render through Ghostscript
+ * into a crisp A4-fitted JPEG (true grayscale when !isColor).
+ * Falls back cleanly to original buffer if Ghostscript is unavailable.
+ */
+async function prepareImageForWifi(buf, ext, isColor) {
+  if (!['.jpg', '.jpeg', '.png'].includes(ext)) return { buf, ext };
+  const needsGrayscale = !isColor;
+  const needsCompress = buf.length > 500 * 1024;
+  if (!needsGrayscale && !needsCompress && ext !== '.png') return { buf, ext };
+
+  try {
+    const pdfBuf = await imageToPdfBuffer(buf, ext, true);
+    const pages = await pdfToJpegBuffers(pdfBuf, isColor);
+    if (pages.length > 0) {
+      log('   Optimized image: ' + (buf.length / 1024).toFixed(0) + ' KB -> ' + (pages[0].length / 1024).toFixed(0) + ' KB (' + (isColor ? 'Colour' : 'Grayscale B&W') + ')');
+      return { buf: pages[0], ext: '.jpg' };
+    }
+  } catch (err) {
+    log('   Image optimization skipped (' + err.message.split('\n')[0] + ') — sending original.');
+  }
+  return { buf, ext };
+}
+
+/**
  * Map file extension to MIME type candidates (in priority order).
  * For images we try native format first (HP printers support image/jpeg natively),
  * then fall back to PDF, then octet-stream.
@@ -127,35 +176,58 @@ function getMimeCandidates(ext) {
 
 /**
  * Query the printer for supported document formats via IPP Get-Printer-Attributes.
- * Returns an array of MIME type strings, or [] on failure.
+ * Cached per PRINTER_URL for fast subsequent jobs. Times out after 8s.
  */
 function getSupportedFormats(printer) {
+  if (supportedFormatsCache.has(PRINTER_URL)) {
+    return Promise.resolve(supportedFormatsCache.get(PRINTER_URL));
+  }
   return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve([]);
+    }, 8000);
+
     printer.execute('Get-Printer-Attributes', {
       'operation-attributes-tag': {
         'requesting-user-name': 'PrintScan',
         'requested-attributes': ['document-format-supported'],
       },
     }, (err, res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       if (err || !res) return resolve([]);
       try {
         const attrs = res['printer-attributes-tag'];
         const fmts = attrs && attrs['document-format-supported'];
         if (!fmts) return resolve([]);
-        resolve(Array.isArray(fmts) ? fmts : [fmts]);
+        const list = Array.isArray(fmts) ? fmts : [fmts];
+        supportedFormatsCache.set(PRINTER_URL, list);
+        resolve(list);
       } catch (_) { resolve([]); }
     });
   });
 }
 
 /**
- * Submit one Print-Job to the printer.
+ * Submit one Print-Job to the printer with a 45s request timeout.
  * Retries on server-error-busy (printer busy with previous job).
  * Returns { docFormat, jobId } on acceptance.
  */
 function ippSubmitJob(printer, data, name, docFormat, copies, isColor, retriesLeft) {
   if (retriesLeft === undefined) retriesLeft = 10;
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('Printer did not respond to Print-Job within 45s.'));
+    }, 45000);
+
+    log('   Sending ' + (data.length / 1024).toFixed(0) + ' KB as ' + docFormat + '...');
     printer.execute('Print-Job', {
       'operation-attributes-tag': {
         'requesting-user-name': 'PrintScan',
@@ -168,15 +240,18 @@ function ippSubmitJob(printer, data, name, docFormat, copies, isColor, retriesLe
       },
       data,
     }, (err, res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       if (err) return reject(new Error('IPP error: ' + err.message));
       const code = res && res.statusCode;
       if (code === 'server-error-busy') {
         if (retriesLeft > 0) {
-          log('   Printer busy — retrying in 3s (' + retriesLeft + ' left)...');
+          log('   Printer busy — retrying in 2s (' + retriesLeft + ' left)...');
           setTimeout(() => {
             ippSubmitJob(printer, data, name, docFormat, copies, isColor, retriesLeft - 1)
               .then(resolve).catch(reject);
-          }, 3000);
+          }, 2000);
         } else {
           reject(new Error('Printer stayed busy after all retries. Try again in a moment.'));
         }
@@ -198,11 +273,10 @@ function ippSubmitJob(printer, data, name, docFormat, copies, isColor, retriesLe
  */
 function waitForJobCompletion(printer, jobId, fileId) {
   const MAX_MS   = 5 * 60 * 1000; // 5 min max
-  const POLL_MS  = 2500;
+  const POLL_MS  = 1000;          // 1s polling for fast completion feedback
   const start    = Date.now();
   return new Promise((resolve, reject) => {
     function poll() {
-      // Check if user requested cancel
       const job = fileId && activeIppJobs.get(fileId);
       if (job && job.canceled) return reject(new Error('Print job canceled by user'));
 
@@ -215,11 +289,13 @@ function waitForJobCompletion(printer, jobId, fileId) {
           'requested-attributes': ['job-state', 'job-state-reasons'],
         },
       }, (err, res) => {
-        if (err) return setTimeout(poll, POLL_MS); // can't query, keep polling
+        if (err) return setTimeout(poll, POLL_MS);
+        const code    = res && res.statusCode;
+        if (code === 'client-error-not-found') return resolve(); // printer already finished & cleared job
         const attrs   = res && res['job-attributes-tag'];
         const state   = attrs && attrs['job-state'];
         const reasons = (attrs && attrs['job-state-reasons']) || '';
-        if (state === 9)  return resolve();  // completed ✅
+        if (state === 9)  return resolve();  // completed
         if (state === 7)  return reject(new Error('Print job canceled on printer'));
         if (state === 8)  return reject(new Error('Print job aborted: ' + reasons));
         log('   Job #' + jobId + ' state=' + (state || '?') + ' — waiting...');
@@ -237,7 +313,6 @@ function waitForJobCompletion(printer, jobId, fileId) {
 async function ippPrint(printer, data, name, docFormat, copies, isColor, fileId) {
   const { jobId } = await ippSubmitJob(printer, data, name, docFormat, copies, isColor);
   if (jobId) {
-    // Register job so cancel handler can target it
     if (fileId) activeIppJobs.set(fileId, { printer, jobId, canceled: false });
     log('   Job #' + jobId + ' accepted — waiting for completion...');
     try {
@@ -247,8 +322,8 @@ async function ippPrint(printer, data, name, docFormat, copies, isColor, fileId)
     }
     log('   Job #' + jobId + ' completed successfully.');
   } else {
-    log('   Job accepted (no job-id). Waiting 8s for printer...');
-    await new Promise(r => setTimeout(r, 8000));
+    log('   Job accepted (no job-id). Waiting 4s for printer...');
+    await new Promise(r => setTimeout(r, 4000));
   }
   return docFormat;
 }
@@ -257,22 +332,29 @@ async function ippPrint(printer, data, name, docFormat, copies, isColor, fileId)
 async function printWifi(buf, name, copies, isColor, fileId) {
   if (!PRINTER_URL) throw new Error('PRINTER_URL not set in .env');
 
-  const ext = path.extname(name).toLowerCase();
+  let ext = path.extname(name).toLowerCase();
   const printer = ipp.Printer(PRINTER_URL);
 
   const supported = await getSupportedFormats(printer);
   log('   Printer supports: ' + (supported.join(', ') || '(unknown)'));
 
-  // PDF but printer doesn't support application/pdf → convert pages to JPEG
+  // PDF but printer doesn't support application/pdf -> convert pages to JPEG
   if (ext === '.pdf' && !supported.includes('application/pdf') && supported.includes('image/jpeg')) {
-    log('   PDF not natively supported. Converting pages to JPEG via ghostscript...');
-    const pages = await pdfToJpegBuffers(buf);
+    log('   PDF not natively supported. Converting pages via ghostscript (' + (isColor ? 'Colour' : 'B&W Grayscale') + ')...');
+    const pages = await pdfToJpegBuffers(buf, isColor);
     log('   Converted ' + pages.length + ' page(s). Printing...');
     for (let i = 0; i < pages.length; i++) {
       log('   Printing page ' + (i + 1) + '/' + pages.length + '...');
       await ippPrint(printer, pages[i], name + '_p' + (i + 1), 'image/jpeg', copies, isColor, fileId);
     }
-    return 'Printed ' + pages.length + ' page(s) via Wi-Fi IPP (' + (isColor ? 'Colour' : 'B&W') + ') as JPEG';
+    return 'Printed ' + pages.length + ' page(s) (' + (isColor ? 'Colour' : 'B&W') + ')';
+  }
+
+  // Convert image to true grayscale when B&W or shrink huge camera images for speed
+  if (['.jpg', '.jpeg', '.png'].includes(ext) && (supported.length === 0 || supported.includes('image/jpeg'))) {
+    const prepared = await prepareImageForWifi(buf, ext, isColor);
+    buf = prepared.buf;
+    ext = prepared.ext;
   }
 
   // Generic format retry loop
@@ -287,19 +369,19 @@ async function printWifi(buf, name, copies, isColor, fileId) {
     let data = buf;
     if (fmt === 'application/pdf' && ['.jpg', '.jpeg', '.png'].includes(ext)) {
       log('   Converting image to PDF for format ' + fmt + '...');
-      data = await imageToPdfBuffer(buf, ext);
+      data = await imageToPdfBuffer(buf, ext, false);
     }
     log('   Trying document-format: ' + fmt);
     try {
       const usedFmt = await ippPrint(printer, data, name, fmt, copies, isColor, fileId);
-      return 'Printed via Wi-Fi IPP (' + (isColor ? 'Colour' : 'B&W') + ') as ' + usedFmt;
+      return 'Printed (' + (isColor ? 'Colour' : 'B&W') + ')';
     } catch (err) {
       const msg = err.message || '';
       if (msg.includes('document-format-not-supported') || msg.includes('client-error')) {
         log('   Format ' + fmt + ' rejected — trying next...');
         continue;
       }
-      throw err;  // includes 'canceled by user' — propagates up immediately
+      throw err;
     }
   }
 
@@ -381,12 +463,8 @@ socket.on('print:execute', async (data) => {
   log('\n--- Print Job ---');
   log('File   : ' + originalName);
   log('Copies : ' + numCopies + ' | Colour: ' + (isColor ? 'Yes' : 'No (B&W)'));
-  const tmpPath = path.join(TEMP_DIR, uuidv4() + '-' + originalName);
-  let tmpWritten = false;
   try {
     const buf = Buffer.from(fileBase64, 'base64');
-    fs.writeFileSync(tmpPath, buf);
-    tmpWritten = true;
     const message = await print(buf, originalName, numCopies, isColor, fileId);
     log('SUCCESS: ' + message);
     socket.emit('print:result', { fileId, originalName, success: true, message, requestSocketId });
@@ -395,7 +473,6 @@ socket.on('print:execute', async (data) => {
     socket.emit('print:result', { fileId, originalName, success: false, message: 'Print error: ' + err.message, requestSocketId });
   } finally {
     activeIppJobs.delete(fileId);
-    if (tmpWritten && fs.existsSync(tmpPath)) { try { fs.unlinkSync(tmpPath); } catch(_) {} }
   }
 });
 

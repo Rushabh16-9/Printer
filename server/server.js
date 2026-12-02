@@ -352,73 +352,19 @@ app.post("/api/cancel", express.json(), async (req, res) => {
       return res.json({ success: true, removedFromQueue: true, message: job.message });
     }
 
-    // 2. If already finished
-    if (job.status !== "printing") {
-      return res.json({ success: false, message: "Job already " + job.status + "." });
-    }
-
-    // 3. Currently printing on agent -> relay cancel to agent
-    job.cancelRequested = true;
-    const agentInfo = agents.get(job.agentId);
-    const agentSocket = agentInfo && io.sockets.sockets.get(agentInfo.socketId);
-    if (!agentSocket) {
-      finalizeActiveJob(job.agentId, "canceled", "Print job canceled (agent disconnected).");
-      processNextJob(job.agentId);
-      return res.json({ success: true, message: "Print job canceled." });
-    }
-
-    const result = await new Promise((resolve) => {
-      const timeout = setTimeout(() => {
-        resolve({ success: false, message: "Cancel timed out" });
-      }, 15000);
-
-      agentSocket.emit("print:cancel", { fileId, originalName: job.originalName });
-
-      io.once("print:cancel:result:" + fileId, (data) => {
-        clearTimeout(timeout);
-        resolve(data);
+    // 2. Do not allow cancel once printing has already started
+    if (job.status === "printing") {
+      return res.status(400).json({
+        success: false,
+        message: "Printing has already started and cannot be canceled.",
       });
-    });
-
-    // Safety fallback: advance queue if agent doesn't send print:result within 6s
-    if (result.success && pq.activeJob && pq.activeJob.fileId === fileId && !job.cancelTimeout) {
-      job.cancelTimeout = setTimeout(() => {
-        if (pq.activeJob && pq.activeJob.fileId === fileId) {
-          finalizeActiveJob(job.agentId, "canceled", result.message || "Print job canceled.");
-          processNextJob(job.agentId);
-        }
-      }, 6000);
     }
 
-    return res.json(result);
+    // 3. If already finished
+    return res.json({ success: false, message: "Job already " + job.status + "." });
   }
 
-  if (agents.size === 0) {
-    return res.status(503).json({ success: false, error: "No agent connected" });
-  }
-
-  let agentInfo = shopId ? [...agents.values()].find(a => a.name.toLowerCase() === shopId.toLowerCase() || a.id === shopId) : [...agents.values()][0];
-  if (!agentInfo) agentInfo = [...agents.values()][0];
-  const agentSocket = io.sockets.sockets.get(agentInfo.socketId);
-
-  if (!agentSocket) {
-    return res.status(503).json({ success: false, error: "Agent disconnected" });
-  }
-
-  const result = await new Promise((resolve) => {
-    const timeout = setTimeout(() => {
-      resolve({ success: false, message: "Cancel timed out" });
-    }, 15000);
-
-    agentSocket.emit("print:cancel", { fileId, originalName });
-
-    io.once("print:cancel:result:" + fileId, (data) => {
-      clearTimeout(timeout);
-      resolve(data);
-    });
-  });
-
-  res.json(result);
+  return res.status(404).json({ success: false, error: "Queued job not found." });
 });
 
 // --- Socket.IO ----------------------------------------------------------------
@@ -605,15 +551,24 @@ const HTML = `<!DOCTYPE html>
     .queue-num{min-width:64px;height:64px;padding:0 12px;border-radius:16px;background:rgba(245,158,11,.2);border:1px solid rgba(245,158,11,.5);display:flex;align-items:center;justify-content:center;font-size:1.65rem;font-weight:900;color:#fde68a;flex-shrink:0}
     .queue-title{font-size:1.05rem;font-weight:700;color:#fff;margin-bottom:4px}
     .queue-sub{font-size:.86rem;color:#cbd5e1;line-height:1.45}
-    .queue-file{margin-top:12px;padding-top:10px;border-top:1px solid rgba(255,255,255,.08);font-size:.8rem;color:var(--txt2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .queue-file{font-size:.8rem;color:var(--txt2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}
+    .queue-footer{margin-top:14px;padding-top:12px;border-top:1px solid rgba(255,255,255,.08);display:flex;align-items:center;justify-content:space-between;gap:12px}
+    .leave-queue-btn{padding:7px 14px;background:rgba(239,68,68,.1);border:1px solid rgba(239,68,68,.35);border-radius:10px;color:#fca5a5;font-family:'Outfit',sans-serif;font-size:.8rem;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px;flex-shrink:0;transition:background .2s,border-color .2s,color .2s}
+    .leave-queue-btn:hover:not(:disabled){background:rgba(239,68,68,.2);border-color:rgba(239,68,68,.6);color:#fff}
+    .leave-queue-btn:disabled{opacity:.45;cursor:not-allowed}
+    #done-card{display:none;margin-top:18px;padding:22px;border-radius:16px;background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.4);animation:slide-up .3s ease}
+    .done-row{display:flex;align-items:flex-start;gap:14px}
+    .done-icon{width:44px;height:44px;border-radius:12px;background:rgba(16,185,129,.22);border:1px solid rgba(16,185,129,.45);color:#34d399;display:flex;align-items:center;justify-content:center;flex-shrink:0}
+    .done-icon svg{width:22px;height:22px}
+    .done-title{font-size:1.1rem;font-weight:800;color:#ecfdf5;margin-bottom:4px}
+    .done-sub{font-size:.87rem;color:#a7f3d0;line-height:1.45}
+    .another-btn{margin-top:16px;width:100%;padding:12px 18px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.14);border-radius:12px;color:#fff;font-family:'Outfit',sans-serif;font-size:.9rem;font-weight:700;cursor:pointer;transition:background .2s,border-color .2s}
+    .another-btn:hover{background:rgba(255,255,255,.12);border-color:rgba(139,92,246,.5)}
     #print-btn{width:100%;padding:18px 28px;background:linear-gradient(135deg,var(--accentdark) 0%,var(--accent) 50%,var(--cyan) 100%);background-size:200% auto;border:none;border-radius:14px;color:#fff;font-family:'Outfit',sans-serif;font-size:1.05rem;font-weight:800;letter-spacing:.01em;cursor:pointer;transition:background-position .4s,transform .15s,box-shadow .3s,opacity .2s;box-shadow:0 0 36px var(--glow);display:flex;align-items:center;justify-content:center;gap:10px}
     #print-btn:hover:not(:disabled){background-position:right center;transform:translateY(-2px);box-shadow:0 10px 50px var(--glow)}
     #print-btn:active:not(:disabled){transform:translateY(0)}
     #print-btn:disabled{opacity:.4;cursor:not-allowed}
     #print-btn svg{width:20px;height:20px}
-    #cancel-btn{width:100%;padding:14px 28px;background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.4);border-radius:14px;color:#f87171;font-family:'Outfit',sans-serif;font-size:.95rem;font-weight:700;cursor:pointer;display:none;align-items:center;justify-content:center;gap:8px;margin-top:12px;transition:all .2s ease}
-    #cancel-btn:hover:not(:disabled){background:rgba(239,68,68,.22);border-color:rgba(239,68,68,.65);transform:translateY(-1px)}
-    #cancel-btn:disabled{opacity:.4;cursor:not-allowed}
     #status{display:none;margin-top:18px;padding:14px 18px;border-radius:12px;font-size:.9rem;font-weight:500;align-items:center;gap:10px;animation:slide-up .3s ease}
     @keyframes slide-up{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}
     #status.success{background:rgba(16,185,129,.18);border:1px solid rgba(16,185,129,.3);color:#34d399}
@@ -694,12 +649,26 @@ const HTML = `<!DOCTYPE html>
           <div class="queue-sub" id="queue-sub">1 job ahead of you.</div>
         </div>
       </div>
-      <div class="queue-file" id="queue-file"></div>
+      <div class="queue-footer">
+        <div class="queue-file" id="queue-file"></div>
+        <button type="button" class="leave-queue-btn" id="leave-queue-btn" aria-label="Leave print queue">
+          <svg width="14" height="14" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
+          Leave Queue
+        </button>
+      </div>
     </div>
-    <button id="cancel-btn" aria-label="Cancel print job">
-      <svg fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
-      <span id="cancel-btn-text">Cancel Print Job</span>
-    </button>
+    <div id="done-card" role="status" aria-live="polite">
+      <div class="done-row">
+        <div class="done-icon" aria-hidden="true">
+          <svg fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>
+        </div>
+        <div>
+          <div class="done-title" id="done-title">Printed Successfully!</div>
+          <div class="done-sub" id="done-sub">Your file has been printed. Please collect your pages from the printer.</div>
+        </div>
+      </div>
+      <button type="button" class="another-btn" id="another-btn">Print Another File</button>
+    </div>
     <div id="status" role="alert" aria-live="polite"></div>
   </div>
 </div>
@@ -718,8 +687,10 @@ const HTML = `<!DOCTYPE html>
     btnColorYes=document.getElementById('btn-color-yes'),btnColorNo=document.getElementById('btn-color-no'),
     queueHint=document.getElementById('queue-hint'),queueCard=document.getElementById('queue-card'),
     queueNum=document.getElementById('queue-num'),queueTitle=document.getElementById('queue-title'),
-    queueSub=document.getElementById('queue-sub'),queueFile=document.getElementById('queue-file');
-  const cancelBtn=document.getElementById('cancel-btn'),cancelBtnText=document.getElementById('cancel-btn-text');
+    queueSub=document.getElementById('queue-sub'),queueFile=document.getElementById('queue-file'),
+    leaveQueueBtn=document.getElementById('leave-queue-btn'),doneCard=document.getElementById('done-card'),
+    doneTitle=document.getElementById('done-title'),doneSub=document.getElementById('done-sub'),
+    anotherBtn=document.getElementById('another-btn');
 
   const STORAGE_KEY='printscan_active_job_id';
   let currentFile=null,fileReady=false,isColourSelected=true,currentFileId=null,needsReupload=false;
@@ -846,9 +817,9 @@ const HTML = `<!DOCTYPE html>
     printSec.style.display='none';
     progWrap.style.display='none';
     queueCard.style.display='none';
+    doneCard.style.display='none';
     queueHint.style.display='none';
-    cancelBtn.style.display='none';
-    cancelBtn.disabled=false;
+    leaveQueueBtn.disabled=false;
     setControlsLocked(false);
     printBtn.disabled=true;
     hideStatus();
@@ -895,6 +866,7 @@ const HTML = `<!DOCTYPE html>
     preview.style.display='flex';
     printSec.style.display='block';
     queueCard.style.display='none';
+    doneCard.style.display='none';
     hideStatus();
     setStep(2);
 
@@ -925,10 +897,9 @@ const HTML = `<!DOCTYPE html>
         queueTitle.textContent='Queue Position #'+job.position;
         queueSub.textContent=job.aheadCount+' jobs ahead of you (1 printing, '+waitingAhead+' waiting) on '+job.agentName+'.';
       }
-      queueFile.textContent='File: '+job.originalName+' ('+job.copies+(job.copies===1?' copy':' copies')+', '+(job.color?'Colour':'B&W')+')';
-      cancelBtn.style.display='flex';
-      cancelBtn.disabled=false;
-      cancelBtnText.textContent='Leave Queue / Cancel';
+      queueFile.textContent=job.originalName+' ('+job.copies+(job.copies===1?' copy':' copies')+', '+(job.color?'Colour':'B&W')+')';
+      leaveQueueBtn.disabled=false;
+      doneCard.style.display='none';
       setStep(3);
       return;
     }
@@ -936,11 +907,9 @@ const HTML = `<!DOCTYPE html>
     if(job.status==='printing'){
       setControlsLocked(true);
       queueCard.style.display='none';
+      doneCard.style.display='none';
       queueHint.style.display='none';
       showStatus('Printing now on '+job.agentName+' ('+job.originalName+')...','loading');
-      cancelBtn.style.display='flex';
-      cancelBtn.disabled=false;
-      cancelBtnText.textContent='Cancel Print Job';
       setStep(3);
       return;
     }
@@ -950,15 +919,19 @@ const HTML = `<!DOCTYPE html>
     activeJobId=null;
     try{sessionStorage.removeItem(STORAGE_KEY);}catch(_){}
     queueCard.style.display='none';
-    cancelBtn.style.display='none';
-    cancelBtn.disabled=false;
+    leaveQueueBtn.disabled=false;
     setControlsLocked(false);
 
     if(job.status==='completed'){
-      showStatus(job.message||'Your file has been printed!','success');
+      hideStatus();
+      printSec.style.display='none';
+      doneTitle.textContent='Printed Successfully!';
+      doneSub.textContent='"'+job.originalName+'" has been printed ('+(job.message||'Done')+'). Please collect your pages from the printer.';
+      doneCard.style.display='block';
       s1.className='step done';s2.className='step done';s3.className='step done';
-      resetTimer=setTimeout(reset,8000);
+      checkAgentStatus();
     }else{
+      doneCard.style.display='none';
       needsReupload=true;
       window._uploadedFileId=null;
       showStatus(job.message||'Print did not complete.','error');
@@ -1066,11 +1039,12 @@ const HTML = `<!DOCTYPE html>
     }
   });
 
-  cancelBtn.addEventListener('click',async function(){
+  anotherBtn.addEventListener('click',reset);
+
+  leaveQueueBtn.addEventListener('click',async function(){
     const idToCancel=activeJobId||currentFileId;
     if(!idToCancel)return;
-    cancelBtn.disabled=true;
-    showStatus('Canceling print job...','loading');
+    leaveQueueBtn.disabled=true;
     try{
       const res=await fetch('/api/cancel',{
         method:'POST',
@@ -1086,12 +1060,12 @@ const HTML = `<!DOCTYPE html>
           message:data.message||'Removed from print queue.'
         });
       }else if(!data.success){
-        showStatus(data.message||'Could not cancel print job.','error');
-        cancelBtn.disabled=false;
+        showStatus(data.message||'Could not leave queue.','error');
+        leaveQueueBtn.disabled=false;
       }
     }catch(e){
       showStatus('Cancel request failed: '+e.message,'error');
-      cancelBtn.disabled=false;
+      leaveQueueBtn.disabled=false;
     }
   });
 })();
