@@ -1059,7 +1059,8 @@ const HTML = `<!DOCTYPE html>
       if(!data.success)throw new Error(data.error||'Unknown error');
       startTrackingJob(data);
     }catch(err){
-      showStatus('Print error: '+err.message,'error');
+      const msg=(err&&err.message)?err.message:String(err||'Unknown error');
+      showStatus('Print error: '+msg,'error');
       printBtn.disabled=false;
       setStep(2);
     }

@@ -72,6 +72,17 @@ function log(msg) {
   try { fs.appendFileSync(path.join(LOG_DIR, 'agent.log'), line + '\n'); } catch(_) {}
 }
 
+function errMsg(err) {
+  if (!err) return 'Unknown error';
+  if (typeof err === 'string') return err;
+  if (err.message) return err.message;
+  if (Array.isArray(err.errors) && err.errors.length) {
+    return err.errors.map(errMsg).join('; ');
+  }
+  if (err.code) return String(err.code);
+  try { return JSON.stringify(err); } catch (_) { return String(err); }
+}
+
 async function imageToPdfBuffer(imgBuf, ext, fitA4) {
   const { PDFDocument } = require('pdf-lib');
   const doc = await PDFDocument.create();
@@ -157,7 +168,7 @@ async function prepareImageForWifi(buf, ext, isColor) {
       return { buf: pages[0], ext: '.jpg' };
     }
   } catch (err) {
-    log('   Image optimization skipped (' + err.message.split('\n')[0] + ') — sending original.');
+    log('   Image optimization skipped (' + errMsg(err).split('\n')[0] + ') — sending original.');
   }
   return { buf, ext };
 }
@@ -279,7 +290,7 @@ function ippSubmitJob(printer, data, name, docFormat, copies, isColor, caps, ret
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (err) return reject(new Error('IPP error: ' + err.message));
+      if (err) return reject(new Error('IPP error: ' + errMsg(err)));
       const code = res && res.statusCode;
       if (code === 'server-error-busy') {
         if (retriesLeft > 0) {
@@ -439,7 +450,7 @@ async function printWifi(buf, name, copies, isColor, fileId) {
       await ippPrint(printer, data, name, fmt, copies, isColor, fileId, caps);
       return 'Printed (' + (isColor ? 'Colour' : 'B&W') + ')';
     } catch (err) {
-      const msg = err.message || '';
+      const msg = errMsg(err);
       if (msg.includes('document-format-not-supported') || msg.includes('client-error')) {
         log('   Format ' + fmt + ' rejected — trying next...');
         continue;
@@ -552,8 +563,9 @@ socket.on('print:execute', async (data) => {
     log('SUCCESS: ' + message);
     emitPrintResult({ fileId, originalName, success: true, message, requestSocketId });
   } catch (err) {
-    log('FAILED : ' + err.message);
-    emitPrintResult({ fileId, originalName, success: false, message: 'Print error: ' + err.message, requestSocketId });
+    const reason = errMsg(err);
+    log('FAILED : ' + reason);
+    emitPrintResult({ fileId, originalName, success: false, message: 'Print error: ' + reason, requestSocketId });
   } finally {
     activeIppJobs.delete(fileId);
   }
@@ -601,5 +613,5 @@ socket.on('print:cancel', (data) => {
 });
 
 socket.on('disconnect', (reason) => log('Disconnected: ' + reason + '. Reconnecting...'));
-socket.on('connect_error', (err) => log('Connection error: ' + err.message));
+socket.on('connect_error', (err) => log('Connection error: ' + errMsg(err)));
 process.on('SIGINT', () => { log('Agent stopped.'); socket.disconnect(); process.exit(0); });
