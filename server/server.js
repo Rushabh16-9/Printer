@@ -26,17 +26,181 @@ const io = new Server(server, {
 const PORT = process.env.PORT || 4000;
 const AGENT_SECRET = process.env.AGENT_SECRET || null;
 
-// --- In-memory file store -----------------------------------------------------
+// --- In-memory file store & per-printer print queues --------------------------
 const fileStore = new Map();
-const pendingJobs = new Map();
+const printerQueues = new Map(); // agentId -> { activeJob, queue: [], disconnectTimer: null }
+const jobsById = new Map(); // fileId -> job
+
+function getPrinterQueue(agentId) {
+  let pq = printerQueues.get(agentId);
+  if (!pq) {
+    pq = { activeJob: null, queue: [], disconnectTimer: null };
+    printerQueues.set(agentId, pq);
+  }
+  return pq;
+}
+
+function serializeJob(job) {
+  const pq = getPrinterQueue(job.agentId);
+  const queueIdx = pq.queue.findIndex((j) => j.fileId === job.fileId);
+  const isQueued = job.status === "queued" && queueIdx !== -1;
+  const position = isQueued ? queueIdx + 1 : 0;
+  const aheadCount = isQueued ? (pq.activeJob ? 1 : 0) + queueIdx : 0;
+
+  return {
+    fileId: job.fileId,
+    originalName: job.originalName,
+    copies: job.copies,
+    color: job.color,
+    agentId: job.agentId,
+    agentName: job.agentName,
+    status: job.status,
+    position,
+    aheadCount,
+    queueLength: pq.queue.length,
+    isPrinterBusy: Boolean(pq.activeJob),
+    message: job.message || "",
+    createdAt: job.createdAt,
+    startedAt: job.startedAt || null,
+    finishedAt: job.finishedAt || null,
+  };
+}
+
+function getAgentSummaries() {
+  return [...agents.values()].map((a) => {
+    const pq = getPrinterQueue(a.id);
+    return {
+      id: a.id,
+      name: a.name,
+      printerName: a.printerName,
+      connectedAt: a.connectedAt,
+      isBusy: Boolean(pq.activeJob),
+      queueLength: pq.queue.length,
+    };
+  });
+}
+
+function emitJobUpdate(job) {
+  io.to("job:" + job.fileId).emit("job:update", serializeJob(job));
+}
+
+function broadcastQueueState(agentId) {
+  const pq = getPrinterQueue(agentId);
+  if (pq.activeJob) emitJobUpdate(pq.activeJob);
+  for (const queuedJob of pq.queue) {
+    emitJobUpdate(queuedJob);
+  }
+  io.emit("agents:update", { agents: getAgentSummaries() });
+}
+
+function clearJobTimers(job) {
+  if (job.timeout) {
+    clearTimeout(job.timeout);
+    job.timeout = null;
+  }
+  if (job.cancelTimeout) {
+    clearTimeout(job.cancelTimeout);
+    job.cancelTimeout = null;
+  }
+}
+
+function finalizeActiveJob(agentId, status, message) {
+  const pq = getPrinterQueue(agentId);
+  const job = pq.activeJob;
+  if (!job) return null;
+
+  clearJobTimers(job);
+  job.status = status;
+  job.message = message;
+  job.finishedAt = Date.now();
+  job.buffer = null;
+  pq.activeJob = null;
+
+  emitJobUpdate(job);
+  return job;
+}
+
+function processNextJob(agentId) {
+  const pq = getPrinterQueue(agentId);
+  if (pq.activeJob) return;
+
+  const agentInfo = agents.get(agentId);
+  const agentSocket = agentInfo && io.sockets.sockets.get(agentInfo.socketId);
+  if (!agentInfo || !agentSocket) {
+    broadcastQueueState(agentId);
+    return;
+  }
+
+  while (pq.queue.length > 0) {
+    const nextJob = pq.queue.shift();
+    if (!nextJob || !nextJob.buffer) continue;
+
+    nextJob.status = "printing";
+    nextJob.startedAt = Date.now();
+    nextJob.message = "Printing on " + agentInfo.name + "...";
+    pq.activeJob = nextJob;
+
+    const fileBase64 = nextJob.buffer.toString("base64");
+    nextJob.buffer = null; // Free memory immediately once dispatched
+
+    console.log(
+      '\n Print job: "' +
+        nextJob.originalName +
+        '" x' +
+        nextJob.copies +
+        " (" +
+        (nextJob.color ? "Colour" : "B&W") +
+        ') -> agent "' +
+        agentInfo.name +
+        '" (remaining queue: ' +
+        pq.queue.length +
+        ")"
+    );
+
+    nextJob.timeout = setTimeout(() => {
+      if (pq.activeJob && pq.activeJob.fileId === nextJob.fileId) {
+        console.error('   TIMEOUT: "' + nextJob.originalName + '"');
+        finalizeActiveJob(
+          agentId,
+          "failed",
+          "Print agent timed out (5 min). Check the agent is running."
+        );
+        processNextJob(agentId);
+      }
+    }, 5 * 60 * 1000);
+
+    agentSocket.emit("print:execute", {
+      fileId: nextJob.fileId,
+      originalName: nextJob.originalName,
+      fileBase64,
+      copies: nextJob.copies,
+      color: nextJob.color,
+    });
+
+    broadcastQueueState(agentId);
+    return;
+  }
+
+  broadcastQueueState(agentId);
+}
 
 setInterval(() => {
   const tenMin = 10 * 60 * 1000;
+  const fifteenMin = 15 * 60 * 1000;
   const now = Date.now();
   for (const [id, f] of fileStore) {
     if (now - f.uploadedAt > tenMin) {
       fileStore.delete(id);
       console.log("[CLEANUP] Auto-deleted stale file: " + f.originalName);
+    }
+  }
+  for (const [id, job] of jobsById) {
+    if (
+      ["completed", "failed", "canceled"].includes(job.status) &&
+      job.finishedAt &&
+      now - job.finishedAt > fifteenMin
+    ) {
+      jobsById.delete(id);
     }
   }
 }, 60 * 1000);
@@ -72,9 +236,15 @@ app.post("/api/upload", upload.single("file"), (req, res) => {
   res.json({ success: true, fileId, size: req.file.size });
 });
 
-app.post("/api/print-job", express.json(), async (req, res) => {
-  const { fileId, originalName, copies = 1, color = true, shopId } = req.body;
+app.post("/api/print-job", express.json(), (req, res) => {
+  const { fileId, copies = 1, color = true, shopId } = req.body;
   if (!fileId) return res.status(400).json({ success: false, error: "No fileId provided" });
+
+  // Prevent duplicate submission if user clicks twice or retries
+  const existingJob = jobsById.get(fileId);
+  if (existingJob) {
+    return res.json({ success: true, ...serializeJob(existingJob) });
+  }
 
   const stored = fileStore.get(fileId);
   if (!stored) return res.status(404).json({ success: false, error: "File not found or expired. Please re-upload." });
@@ -88,7 +258,7 @@ app.post("/api/print-job", express.json(), async (req, res) => {
   if (shopId) {
     agentInfo = [...agents.values()].find(a => a.name.toLowerCase() === shopId.toLowerCase() || a.id === shopId);
   }
-  
+
   // Fallback: if no shopId provided or not found, use the first connected printer
   if (!agentInfo) {
     agentInfo = [...agents.values()][0];
@@ -98,62 +268,135 @@ app.post("/api/print-job", express.json(), async (req, res) => {
 
   if (!agentSocket) {
     agents.delete(agentId);
+    broadcastQueueState(agentId);
     return res.status(503).json({ success: false, error: "Print agent disconnected. Please try again." });
   }
 
   const isColor = color !== false && color !== "false";
-  const numCopies = Math.min(parseInt(copies) || 1, 20);
-  console.log('\n Print job: "' + stored.originalName + '" x' + numCopies + ' (' + (isColor ? "Colour" : "B&W") + ') -> agent "' + agentInfo.name + '"');
+  const numCopies = Math.min(Math.max(parseInt(copies) || 1, 1), 20);
+  const pq = getPrinterQueue(agentId);
 
-  const fileBase64 = stored.buffer.toString("base64");
+  const job = {
+    fileId,
+    originalName: stored.originalName,
+    copies: numCopies,
+    color: isColor,
+    agentId,
+    agentName: agentInfo.name,
+    status: "queued",
+    message: "",
+    createdAt: Date.now(),
+    startedAt: null,
+    finishedAt: null,
+    buffer: stored.buffer,
+    timeout: null,
+    cancelTimeout: null,
+    cancelRequested: false,
+  };
+
   fileStore.delete(fileId);
+  jobsById.set(fileId, job);
+  pq.queue.push(job);
 
-  const result = await new Promise((resolve) => {
-    const timeout = setTimeout(() => {
-      pendingJobs.delete(fileId);
-      resolve({ success: false, message: "Print agent timed out (5 min). Check the agent is running." });
-    }, 5 * 60 * 1000);
-
-    // Save the resolve function so the socket can call it
-    pendingJobs.set(fileId, (data) => {
-      clearTimeout(timeout);
-      pendingJobs.delete(fileId);
-      resolve(data);
-    });
-
-    agentSocket.emit("print:execute", {
-      fileId,
-      originalName: stored.originalName,
-      fileBase64,
-      copies: numCopies,
-      color: isColor,
-    });
-  });
-
-  if (result.success) {
-    console.log("   OK: " + result.message);
-    res.json({ success: true, message: result.message || "File sent to printer! " });
-  } else {
-    console.error("   FAIL: " + result.message);
-    res.json({ success: false, error: result.message });
+  if (pq.activeJob) {
+    console.log(
+      '\n [QUEUE] Added "' +
+        job.originalName +
+        '" x' +
+        numCopies +
+        ' -> agent "' +
+        agentInfo.name +
+        '" at position #' +
+        pq.queue.length
+    );
   }
+
+  // Starts immediately if printer is idle; otherwise updates queue state
+  processNextJob(agentId);
+
+  res.json({ success: true, ...serializeJob(job) });
+});
+
+app.get("/api/job/:fileId", (req, res) => {
+  const job = jobsById.get(req.params.fileId);
+  if (!job) {
+    return res.status(404).json({ success: false, error: "Job not found or expired." });
+  }
+  res.json({ success: true, ...serializeJob(job) });
 });
 
 app.get("/api/agents", (req, res) => {
-  const list = [...agents.values()].map((a) => ({ id: a.id, name: a.name, printerName: a.printerName, connectedAt: a.connectedAt }));
-  res.json({ agents: list });
+  res.json({ agents: getAgentSummaries() });
 });
 
-// Cancel a print job - relay the cancel request to the agent
+// Cancel a print job - remove from queue if waiting, or relay cancel to agent if printing
 app.post("/api/cancel", express.json(), async (req, res) => {
-  const { fileId, originalName } = req.body;
+  const { fileId, originalName, shopId } = req.body;
   if (!fileId) return res.status(400).json({ success: false, error: "No fileId" });
+
+  const job = jobsById.get(fileId);
+  if (job) {
+    const pq = getPrinterQueue(job.agentId);
+
+    // 1. If still waiting in queue, remove immediately without bothering the printer
+    if (job.status === "queued") {
+      const idx = pq.queue.findIndex((j) => j.fileId === fileId);
+      if (idx !== -1) pq.queue.splice(idx, 1);
+      job.status = "canceled";
+      job.message = "Print job removed from queue.";
+      job.finishedAt = Date.now();
+      job.buffer = null;
+      console.log('[QUEUE] Canceled queued job "' + job.originalName + '"');
+      emitJobUpdate(job);
+      broadcastQueueState(job.agentId);
+      return res.json({ success: true, removedFromQueue: true, message: job.message });
+    }
+
+    // 2. If already finished
+    if (job.status !== "printing") {
+      return res.json({ success: false, message: "Job already " + job.status + "." });
+    }
+
+    // 3. Currently printing on agent -> relay cancel to agent
+    job.cancelRequested = true;
+    const agentInfo = agents.get(job.agentId);
+    const agentSocket = agentInfo && io.sockets.sockets.get(agentInfo.socketId);
+    if (!agentSocket) {
+      finalizeActiveJob(job.agentId, "canceled", "Print job canceled (agent disconnected).");
+      processNextJob(job.agentId);
+      return res.json({ success: true, message: "Print job canceled." });
+    }
+
+    const result = await new Promise((resolve) => {
+      const timeout = setTimeout(() => {
+        resolve({ success: false, message: "Cancel timed out" });
+      }, 15000);
+
+      agentSocket.emit("print:cancel", { fileId, originalName: job.originalName });
+
+      io.once("print:cancel:result:" + fileId, (data) => {
+        clearTimeout(timeout);
+        resolve(data);
+      });
+    });
+
+    // Safety fallback: advance queue if agent doesn't send print:result within 6s
+    if (result.success && pq.activeJob && pq.activeJob.fileId === fileId && !job.cancelTimeout) {
+      job.cancelTimeout = setTimeout(() => {
+        if (pq.activeJob && pq.activeJob.fileId === fileId) {
+          finalizeActiveJob(job.agentId, "canceled", result.message || "Print job canceled.");
+          processNextJob(job.agentId);
+        }
+      }, 6000);
+    }
+
+    return res.json(result);
+  }
 
   if (agents.size === 0) {
     return res.status(503).json({ success: false, error: "No agent connected" });
   }
 
-  const { shopId } = req.body;
   let agentInfo = shopId ? [...agents.values()].find(a => a.name.toLowerCase() === shopId.toLowerCase() || a.id === shopId) : [...agents.values()][0];
   if (!agentInfo) agentInfo = [...agents.values()][0];
   const agentSocket = io.sockets.sockets.get(agentInfo.socketId);
@@ -162,7 +405,6 @@ app.post("/api/cancel", express.json(), async (req, res) => {
     return res.status(503).json({ success: false, error: "Agent disconnected" });
   }
 
-  // Send cancel to agent and wait for result
   const result = await new Promise((resolve) => {
     const timeout = setTimeout(() => {
       resolve({ success: false, message: "Cancel timed out" });
@@ -183,6 +425,16 @@ app.post("/api/cancel", express.json(), async (req, res) => {
 io.on("connection", (socket) => {
   console.log("[WS] New connection: " + socket.id);
 
+  socket.on("job:subscribe", (data) => {
+    const fileId = data && data.fileId;
+    if (!fileId) return;
+    socket.join("job:" + fileId);
+    const job = jobsById.get(fileId);
+    if (job) {
+      socket.emit("job:update", serializeJob(job));
+    }
+  });
+
   socket.on("agent:register", (data) => {
     const { id, name, secret } = data;
     if (AGENT_SECRET && secret !== AGENT_SECRET) {
@@ -196,16 +448,33 @@ io.on("connection", (socket) => {
     console.log('[WS] Agent printer: ' + printerName);
     socket.data.agentId = id;
     console.log('[WS] Agent registered: "' + name + '" (' + id + ')');
+
+    const pq = getPrinterQueue(id);
+    if (pq.disconnectTimer) {
+      clearTimeout(pq.disconnectTimer);
+      pq.disconnectTimer = null;
+    }
+
     socket.emit("agent:registered", { agentId: id });
+    io.emit("agents:update", { agents: getAgentSummaries() });
+    processNextJob(id);
   });
 
   socket.on("print:result", (data) => {
     const { fileId } = data;
     console.log('[WS] Print result for "' + data.originalName + '": ' + (data.success ? "OK" : "FAIL") + " " + data.message);
-    
-    // Resolve the HTTP request waiting for this job
-    if (pendingJobs.has(fileId)) {
-      pendingJobs.get(fileId)(data);
+
+    const job = jobsById.get(fileId);
+    if (job) {
+      const pq = getPrinterQueue(job.agentId);
+      if (pq.activeJob && pq.activeJob.fileId === fileId) {
+        const finalStatus = job.cancelRequested ? "canceled" : data.success ? "completed" : "failed";
+        const finalMessage = job.cancelRequested
+          ? "Print job canceled."
+          : data.message || (data.success ? "File printed!" : "Print failed.");
+        finalizeActiveJob(job.agentId, finalStatus, finalMessage);
+        processNextJob(job.agentId);
+      }
     }
   });
 
@@ -226,6 +495,29 @@ io.on("connection", (socket) => {
       const agent = agents.get(agentId);
       agents.delete(agentId);
       console.log('[WS] Agent disconnected: "' + (agent && agent.name) + '" - ' + reason);
+
+      const pq = getPrinterQueue(agentId);
+      if (pq.activeJob) {
+        finalizeActiveJob(agentId, "failed", "Print agent disconnected during printing. Please try again.");
+      }
+
+      if (pq.queue.length > 0 && !pq.disconnectTimer) {
+        pq.disconnectTimer = setTimeout(() => {
+          pq.disconnectTimer = null;
+          if (!agents.has(agentId) && pq.queue.length > 0) {
+            while (pq.queue.length > 0) {
+              const qJob = pq.queue.shift();
+              qJob.status = "failed";
+              qJob.message = "Printer agent stayed disconnected. Please try again.";
+              qJob.finishedAt = Date.now();
+              qJob.buffer = null;
+              emitJobUpdate(qJob);
+            }
+          }
+        }, 30000);
+      }
+
+      io.emit("agents:update", { agents: getAgentSummaries() });
     }
   });
 });
@@ -239,9 +531,10 @@ const HTML = `<!DOCTYPE html>
   <title>PrintScan - Wireless Print</title>
   <meta name="description" content="Upload a file and print it wirelessly from any device, anywhere in the world." />
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet" />
+  <script src="/socket.io/socket.io.js"></script>
   <style>
     *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
-    :root{--bg:#09090f;--surface2:rgba(255,255,255,0.04);--border:rgba(255,255,255,0.08);--accent:#8b5cf6;--accent2:#a78bfa;--accentdark:#6d28d9;--glow:rgba(139,92,246,0.25);--cyan:#06b6d4;--success:#10b981;--error:#ef4444;--txt:#f8fafc;--txt2:#94a3b8;--txt3:#475569}
+    :root{--bg:#09090f;--surface2:rgba(255,255,255,0.04);--border:rgba(255,255,255,0.08);--accent:#8b5cf6;--accent2:#a78bfa;--accentdark:#6d28d9;--glow:rgba(139,92,246,0.25);--cyan:#06b6d4;--success:#10b981;--warn:#f59e0b;--error:#ef4444;--txt:#f8fafc;--txt2:#94a3b8;--txt3:#475569}
     html,body{min-height:100%;font-family:'Outfit',system-ui,sans-serif;background:var(--bg);color:var(--txt);-webkit-font-smoothing:antialiased;overflow-x:hidden}
     .bg-grid{position:fixed;inset:0;z-index:0;pointer-events:none;background-image:linear-gradient(rgba(139,92,246,.04) 1px,transparent 1px),linear-gradient(90deg,rgba(139,92,246,.04) 1px,transparent 1px);background-size:56px 56px}
     .orb1{position:fixed;top:-220px;left:-220px;width:580px;height:580px;background:radial-gradient(circle,rgba(139,92,246,.15) 0%,transparent 70%);pointer-events:none;z-index:0}
@@ -262,9 +555,10 @@ const HTML = `<!DOCTYPE html>
     .arrow{color:var(--txt3);font-size:14px}
     .card{width:100%;max-width:620px;background:rgba(255,255,255,.04);border:1px solid var(--border);border-radius:24px;backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);padding:36px;transition:border-color .3s}
     .card:hover{border-color:rgba(139,92,246,.3)}
-    .agent-status{display:flex;align-items:center;gap:10px;padding:10px 16px;background:rgba(255,255,255,.03);border:1px solid var(--border);border-radius:12px;margin-bottom:28px;font-size:.82rem;color:var(--txt3)}
+    .agent-status{display:flex;align-items:center;gap:10px;padding:10px 16px;background:rgba(255,255,255,.03);border:1px solid var(--border);border-radius:12px;margin-bottom:28px;font-size:.82rem;color:var(--txt2)}
     .agent-dot{width:8px;height:8px;border-radius:50%;background:var(--txt3);flex-shrink:0;transition:background .5s}
     .agent-dot.online{background:var(--success);box-shadow:0 0 8px rgba(16,185,129,.6);animation:pulse 2s infinite}
+    .agent-dot.busy{background:var(--warn);box-shadow:0 0 8px rgba(245,158,11,.6);animation:pulse 1.5s infinite}
     .agent-dot.offline{background:var(--error)}
     @keyframes pulse{0%,100%{opacity:1}50%{opacity:.5}}
     #drop-zone{border:2px dashed var(--border);border-radius:16px;padding:56px 28px;text-align:center;cursor:pointer;transition:all .3s ease;position:relative;overflow:hidden}
@@ -279,8 +573,8 @@ const HTML = `<!DOCTYPE html>
     .chips{display:flex;gap:8px;justify-content:center;flex-wrap:wrap;position:relative;z-index:1}
     .chip{padding:4px 14px;background:rgba(255,255,255,.05);border:1px solid var(--border);border-radius:999px;font-size:11px;font-weight:600;color:var(--txt2);letter-spacing:.04em}
     #preview{display:none;align-items:center;gap:16px;padding:18px 20px;background:rgba(255,255,255,.03);border:1px solid var(--border);border-radius:14px}
-    .file-icon{width:54px;height:54px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:26px;flex-shrink:0}
-    .file-icon.pdf{background:rgba(239,68,68,.15)}.file-icon.word{background:rgba(37,99,235,.15)}.file-icon.img{background:rgba(16,185,129,.15)}.file-icon.other{background:rgba(139,92,246,.15)}
+    .file-icon{width:54px;height:54px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:800;letter-spacing:.04em;flex-shrink:0}
+    .file-icon.pdf{background:rgba(239,68,68,.15);color:#f87171}.file-icon.word{background:rgba(37,99,235,.15);color:#60a5fa}.file-icon.img{background:rgba(16,185,129,.15);color:#34d399}.file-icon.other{background:rgba(139,92,246,.15);color:#a78bfa}
     .file-details{flex:1;min-width:0}
     .file-name{font-size:.95rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
     .file-meta{font-size:.78rem;color:var(--txt3);margin-top:4px}
@@ -301,12 +595,23 @@ const HTML = `<!DOCTYPE html>
     .divider::before,.divider::after{content:'';flex:1;height:1px;background:var(--border)}
     .rm-btn{width:32px;height:32px;border:none;background:rgba(239,68,68,.1);color:var(--error);border-radius:8px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:background .2s;flex-shrink:0}
     .rm-btn:hover{background:rgba(239,68,68,.22)}.rm-btn svg{width:16px;height:16px}
+    .queue-hint{display:none;align-items:center;gap:10px;padding:11px 14px;margin-bottom:14px;border-radius:12px;background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.35);color:#fbbf24;font-size:.84rem;font-weight:500;line-height:1.45}
+    #queue-card{display:none;margin-top:18px;padding:20px;border-radius:16px;background:linear-gradient(135deg,rgba(245,158,11,.12),rgba(139,92,246,.12));border:1px solid rgba(245,158,11,.4);animation:slide-up .3s ease}
+    .queue-top{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px}
+    .queue-pill{display:inline-flex;align-items:center;gap:7px;padding:4px 12px;border-radius:999px;background:rgba(245,158,11,.18);border:1px solid rgba(245,158,11,.45);color:#fbbf24;font-size:11px;font-weight:800;letter-spacing:.08em;text-transform:uppercase}
+    .queue-pill .qdot{width:7px;height:7px;border-radius:50%;background:#fbbf24;animation:pulse 1.3s infinite}
+    .queue-live{font-size:11px;color:var(--txt2);font-weight:600}
+    .queue-pos-row{display:flex;align-items:center;gap:16px;margin-bottom:10px}
+    .queue-num{min-width:64px;height:64px;padding:0 12px;border-radius:16px;background:rgba(245,158,11,.2);border:1px solid rgba(245,158,11,.5);display:flex;align-items:center;justify-content:center;font-size:1.65rem;font-weight:900;color:#fde68a;flex-shrink:0}
+    .queue-title{font-size:1.05rem;font-weight:700;color:#fff;margin-bottom:4px}
+    .queue-sub{font-size:.86rem;color:#cbd5e1;line-height:1.45}
+    .queue-file{margin-top:12px;padding-top:10px;border-top:1px solid rgba(255,255,255,.08);font-size:.8rem;color:var(--txt2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
     #print-btn{width:100%;padding:18px 28px;background:linear-gradient(135deg,var(--accentdark) 0%,var(--accent) 50%,var(--cyan) 100%);background-size:200% auto;border:none;border-radius:14px;color:#fff;font-family:'Outfit',sans-serif;font-size:1.05rem;font-weight:800;letter-spacing:.01em;cursor:pointer;transition:background-position .4s,transform .15s,box-shadow .3s,opacity .2s;box-shadow:0 0 36px var(--glow);display:flex;align-items:center;justify-content:center;gap:10px}
     #print-btn:hover:not(:disabled){background-position:right center;transform:translateY(-2px);box-shadow:0 10px 50px var(--glow)}
     #print-btn:active:not(:disabled){transform:translateY(0)}
     #print-btn:disabled{opacity:.4;cursor:not-allowed}
     #print-btn svg{width:20px;height:20px}
-    #cancel-btn{width:100%;padding:14px 28px;background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.4);border-radius:14px;color:#f87171;font-family:'Outfit',sans-serif;font-size:.95rem;font-weight:700;cursor:pointer;display:none;align-items:center;justify-content:center;gap:8px;margin-top:10px;transition:all .2s ease}
+    #cancel-btn{width:100%;padding:14px 28px;background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.4);border-radius:14px;color:#f87171;font-family:'Outfit',sans-serif;font-size:.95rem;font-weight:700;cursor:pointer;display:none;align-items:center;justify-content:center;gap:8px;margin-top:12px;transition:all .2s ease}
     #cancel-btn:hover:not(:disabled){background:rgba(239,68,68,.22);border-color:rgba(239,68,68,.65);transform:translateY(-1px)}
     #cancel-btn:disabled{opacity:.4;cursor:not-allowed}
     #status{display:none;margin-top:18px;padding:14px 18px;border-radius:12px;font-size:.9rem;font-weight:500;align-items:center;gap:10px;animation:slide-up .3s ease}
@@ -329,9 +634,9 @@ const HTML = `<!DOCTYPE html>
   </header>
   <div class="steps" id="steps">
     <div class="step active" id="s1"><span class="step-n">1</span> Upload file</div>
-    <span class="arrow">›</span>
+    <span class="arrow">&#8250;</span>
     <div class="step" id="s2"><span class="step-n">2</span> Click Print</div>
-    <span class="arrow">›</span>
+    <span class="arrow">&#8250;</span>
     <div class="step" id="s3"><span class="step-n">3</span> Done!</div>
   </div>
   <div class="card">
@@ -348,7 +653,7 @@ const HTML = `<!DOCTYPE html>
       <div class="chips"><span class="chip">PDF</span><span class="chip">Word</span><span class="chip">JPG / PNG</span><span class="chip">Any File</span></div>
     </div>
     <div id="preview">
-      <div class="file-icon other" id="file-icon" aria-hidden="true">??</div>
+      <div class="file-icon other" id="file-icon" aria-hidden="true">FILE</div>
       <div class="file-details">
         <div class="file-name" id="file-name">filename.pdf</div>
         <div class="file-meta" id="file-meta">0 KB</div>
@@ -366,20 +671,35 @@ const HTML = `<!DOCTYPE html>
       <div class="color-row">
         <label class="color-label">Colour Print:</label>
         <div class="color-toggle-group">
-          <button type="button" class="color-btn active" id="btn-color-yes" aria-pressed="true">?? Yes (Colour)</button>
-          <button type="button" class="color-btn" id="btn-color-no" aria-pressed="false">? No (B&amp;W)</button>
+          <button type="button" class="color-btn active" id="btn-color-yes" aria-pressed="true">Yes (Colour)</button>
+          <button type="button" class="color-btn" id="btn-color-no" aria-pressed="false">No (B&amp;W)</button>
         </div>
       </div>
       <div class="divider">Ready to print</div>
+      <div class="queue-hint" id="queue-hint"></div>
       <button id="print-btn" disabled aria-label="Send to printer">
         <svg fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M6 9V2h12v7M6 18H4a2 2 0 01-2-2v-5a2 2 0 012-2h16a2 2 0 012 2v5a2 2 0 01-2 2h-2M6 14h12v8H6v-8z"/></svg>
         Print
       </button>
-      <button id="cancel-btn" aria-label="Cancel print job">
-        <svg fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
-        Cancel Print Job
-      </button>
     </div>
+    <div id="queue-card" aria-live="polite">
+      <div class="queue-top">
+        <span class="queue-pill"><span class="qdot"></span> In Queue</span>
+        <span class="queue-live" id="queue-live">Auto-updating</span>
+      </div>
+      <div class="queue-pos-row">
+        <div class="queue-num" id="queue-num">#1</div>
+        <div>
+          <div class="queue-title" id="queue-title">Waiting in print queue</div>
+          <div class="queue-sub" id="queue-sub">1 job ahead of you.</div>
+        </div>
+      </div>
+      <div class="queue-file" id="queue-file"></div>
+    </div>
+    <button id="cancel-btn" aria-label="Cancel print job">
+      <svg fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
+      <span id="cancel-btn-text">Cancel Print Job</span>
+    </button>
     <div id="status" role="alert" aria-live="polite"></div>
   </div>
 </div>
@@ -395,50 +715,312 @@ const HTML = `<!DOCTYPE html>
     copiesIn=document.getElementById('copies'),agentDot=document.getElementById('agent-dot'),
     agentLabel=document.getElementById('agent-label'),
     s1=document.getElementById('s1'),s2=document.getElementById('s2'),s3=document.getElementById('s3'),
-    btnColorYes=document.getElementById('btn-color-yes'),btnColorNo=document.getElementById('btn-color-no');
-  const cancelBtn=document.getElementById('cancel-btn');
-  let currentFile=null,fileReady=false,isColourSelected=true,currentFileId=null;
-  async function checkAgentStatus(){
-    try {
-      const urlParams = new URLSearchParams(window.location.search);
-      const targetShop = urlParams.get('shop');
-      const r = await fetch('/api/agents');
-      const d = await r.json();
-      
-      let foundAgent = null;
-      if (targetShop) {
-        foundAgent = d.agents.find(a => a.name === targetShop);
-      } else if (d.agents && d.agents.length > 0) {
-        foundAgent = d.agents[0]; // fallback
-      }
+    btnColorYes=document.getElementById('btn-color-yes'),btnColorNo=document.getElementById('btn-color-no'),
+    queueHint=document.getElementById('queue-hint'),queueCard=document.getElementById('queue-card'),
+    queueNum=document.getElementById('queue-num'),queueTitle=document.getElementById('queue-title'),
+    queueSub=document.getElementById('queue-sub'),queueFile=document.getElementById('queue-file');
+  const cancelBtn=document.getElementById('cancel-btn'),cancelBtnText=document.getElementById('cancel-btn-text');
 
-      if (foundAgent) {
-        agentDot.className = 'agent-dot online';
-        agentLabel.textContent = 'Printer ready — ' + foundAgent.name;
-      } else {
-        agentDot.className = 'agent-dot offline';
-        if (targetShop) {
-          agentLabel.textContent = 'Printer offline: ' + targetShop;
-        } else {
-          agentLabel.textContent = 'No printer connected. Scan a shop QR code.';
+  const STORAGE_KEY='printscan_active_job_id';
+  let currentFile=null,fileReady=false,isColourSelected=true,currentFileId=null,needsReupload=false;
+  let activeJobId=null,jobPollTimer=null,resetTimer=null;
+
+  const urlParams=new URLSearchParams(window.location.search);
+  const targetShop=urlParams.get('shop')||'';
+
+  const socket=(typeof io==='function')?io():null;
+  if(socket){
+    socket.on('connect',function(){
+      if(activeJobId)socket.emit('job:subscribe',{fileId:activeJobId});
+    });
+    socket.on('agents:update',function(d){
+      if(d&&d.agents)renderAgents(d.agents);
+    });
+    socket.on('job:update',function(job){
+      if(job&&job.fileId===activeJobId)applyJobUpdate(job);
+    });
+  }
+
+  function renderAgents(agentList){
+    let foundAgent=null;
+    if(targetShop){
+      foundAgent=agentList.find(function(a){return a.name.toLowerCase()===targetShop.toLowerCase()||a.id===targetShop;});
+    }else if(agentList&&agentList.length>0){
+      foundAgent=agentList[0];
+    }
+
+    if(foundAgent){
+      if(foundAgent.isBusy){
+        agentDot.className='agent-dot busy';
+        const qTxt=foundAgent.queueLength>0?(' ('+(foundAgent.queueLength)+' in queue)'):'';
+        agentLabel.textContent='Printer busy — '+foundAgent.name+' (1 printing'+qTxt+')';
+        if(!activeJobId&&fileReady){
+          const nextPos=foundAgent.queueLength+1;
+          queueHint.style.display='flex';
+          queueHint.textContent='Printer is busy right now. Clicking Print will place you at Queue #'+nextPos+'.';
+        }else{
+          queueHint.style.display='none';
         }
+      }else{
+        agentDot.className='agent-dot online';
+        agentLabel.textContent='Printer ready — '+foundAgent.name;
+        queueHint.style.display='none';
       }
-    } catch (_) {
-      agentDot.className = 'agent-dot offline';
-      agentLabel.textContent = 'Cannot reach server.';
+    }else{
+      agentDot.className='agent-dot offline';
+      queueHint.style.display='none';
+      agentLabel.textContent=targetShop?('Printer offline: '+targetShop):'No printer connected. Scan a shop QR code.';
     }
   }
-  checkAgentStatus();setInterval(checkAgentStatus,10000);
-  btnColorYes.addEventListener('click',function(){isColourSelected=true;btnColorYes.classList.add('active');btnColorYes.setAttribute('aria-pressed','true');btnColorNo.classList.remove('active');btnColorNo.setAttribute('aria-pressed','false');});
-  btnColorNo.addEventListener('click',function(){isColourSelected=false;btnColorNo.classList.add('active');btnColorNo.setAttribute('aria-pressed','true');btnColorYes.classList.remove('active');btnColorYes.setAttribute('aria-pressed','false');});
+
+  async function checkAgentStatus(){
+    try{
+      const r=await fetch('/api/agents');
+      const d=await r.json();
+      renderAgents(d.agents||[]);
+    }catch(_){
+      agentDot.className='agent-dot offline';
+      agentLabel.textContent='Cannot reach server.';
+    }
+  }
+  checkAgentStatus();
+  setInterval(checkAgentStatus,5000);
+
+  btnColorYes.addEventListener('click',function(){
+    if(activeJobId)return;
+    isColourSelected=true;
+    btnColorYes.classList.add('active');btnColorYes.setAttribute('aria-pressed','true');
+    btnColorNo.classList.remove('active');btnColorNo.setAttribute('aria-pressed','false');
+  });
+  btnColorNo.addEventListener('click',function(){
+    if(activeJobId)return;
+    isColourSelected=false;
+    btnColorNo.classList.add('active');btnColorNo.setAttribute('aria-pressed','true');
+    btnColorYes.classList.remove('active');btnColorYes.setAttribute('aria-pressed','false');
+  });
+
   function fmtBytes(b){if(b<1024)return b+' B';if(b<1048576)return(b/1024).toFixed(1)+' KB';return(b/1048576).toFixed(1)+' MB';}
   function getCategory(name){const ext=name.split('.').pop().toLowerCase();if(ext==='pdf')return'pdf';if(['doc','docx'].includes(ext))return'word';if(['jpg','jpeg','png','gif','bmp','webp','tiff','svg'].includes(ext))return'img';return'other';}
-  function getEmoji(cat){return{pdf:'??',word:'??',img:'???',other:'??'}[cat];}
-  function showStatus(msg,type){statusEl.className='status '+type;statusEl.style.display='flex';statusEl.innerHTML=type==='loading'?'<div class="spin"></div>'+msg:type==='success'?'? '+msg:'? '+msg;}
+  function getIconLabel(cat){return{pdf:'PDF',word:'DOC',img:'IMG',other:'FILE'}[cat];}
+
+  function showStatus(msg,type){
+    statusEl.className='status '+type;
+    statusEl.style.display='flex';
+    statusEl.innerHTML='';
+    if(type==='loading'){
+      const sp=document.createElement('div');
+      sp.className='spin';
+      statusEl.appendChild(sp);
+    }else{
+      const sym=document.createElement('span');
+      sym.textContent=type==='success'?'\u2713 ':'\u2715 ';
+      sym.style.fontWeight='800';
+      statusEl.appendChild(sym);
+    }
+    const txt=document.createElement('span');
+    txt.textContent=msg;
+    statusEl.appendChild(txt);
+  }
   function hideStatus(){statusEl.style.display='none';statusEl.innerHTML='';}
-  function setStep(n){[s1,s2,s3].forEach((s,i)=>{s.className='step'+(i<n-1?' done':i===n-1?' active':'');});}
-  function reset(){currentFile=null;fileReady=false;dropZone.style.display='';preview.style.display='none';printSec.style.display='none';progWrap.style.display='none';printBtn.disabled=true;hideStatus();setStep(1);}
-  function handleFile(file){if(!file)return;currentFile=file;fileReady=false;printBtn.disabled=true;const cat=getCategory(file.name);fileIcon.className='file-icon '+cat;fileIcon.textContent=getEmoji(cat);fileName.textContent=file.name;fileMeta.textContent=fmtBytes(file.size);progFill.style.width='0%';progWrap.style.display='';dropZone.style.display='none';preview.style.display='flex';printSec.style.display='block';hideStatus();setStep(2);const fd=new FormData();fd.append('file',file);const xhr=new XMLHttpRequest();xhr.open('POST','/api/upload');xhr.upload.onprogress=function(e){if(e.lengthComputable)progFill.style.width=Math.round(e.loaded/e.total*100)+'%';};xhr.onload=function(){progWrap.style.display='none';if(xhr.status===200){const res=JSON.parse(xhr.responseText);window._uploadedFileId=res.fileId;currentFileId=res.fileId;fileMeta.textContent=fmtBytes(file.size)+' — Ready ?';fileReady=true;printBtn.disabled=false;}else{showStatus('Upload failed. Please try again.','error');reset();}};xhr.onerror=function(){showStatus('Network error.','error');reset();};xhr.send(fd);}
+  function setStep(n){[s1,s2,s3].forEach(function(s,i){s.className='step'+(i<n-1?' done':i===n-1?' active':'');});}
+
+  function stopJobPolling(){
+    if(jobPollTimer){clearInterval(jobPollTimer);jobPollTimer=null;}
+  }
+
+  function setControlsLocked(locked){
+    copiesIn.disabled=locked;
+    rmBtn.disabled=locked;
+    rmBtn.style.opacity=locked?'0.35':'1';
+    printBtn.disabled=locked||!fileReady;
+  }
+
+  function reset(){
+    stopJobPolling();
+    if(resetTimer){clearTimeout(resetTimer);resetTimer=null;}
+    activeJobId=null;
+    try{sessionStorage.removeItem(STORAGE_KEY);}catch(_){}
+    currentFile=null;fileReady=false;currentFileId=null;window._uploadedFileId=null;needsReupload=false;
+    dropZone.style.display='';
+    preview.style.display='none';
+    printSec.style.display='none';
+    progWrap.style.display='none';
+    queueCard.style.display='none';
+    queueHint.style.display='none';
+    cancelBtn.style.display='none';
+    cancelBtn.disabled=false;
+    setControlsLocked(false);
+    printBtn.disabled=true;
+    hideStatus();
+    setStep(1);
+    checkAgentStatus();
+  }
+
+  function uploadFileAsync(file){
+    return new Promise(function(resolve,reject){
+      progFill.style.width='0%';
+      progWrap.style.display='';
+      const fd=new FormData();
+      fd.append('file',file);
+      const xhr=new XMLHttpRequest();
+      xhr.open('POST','/api/upload');
+      xhr.upload.onprogress=function(e){if(e.lengthComputable)progFill.style.width=Math.round(e.loaded/e.total*100)+'%';};
+      xhr.onload=function(){
+        progWrap.style.display='none';
+        if(xhr.status===200){
+          const res=JSON.parse(xhr.responseText);
+          window._uploadedFileId=res.fileId;
+          currentFileId=res.fileId;
+          needsReupload=false;
+          resolve(res.fileId);
+        }else{
+          reject(new Error('Upload failed. Please try again.'));
+        }
+      };
+      xhr.onerror=function(){progWrap.style.display='none';reject(new Error('Network error.'));};
+      xhr.send(fd);
+    });
+  }
+
+  function handleFile(file){
+    if(!file)return;
+    if(resetTimer){clearTimeout(resetTimer);resetTimer=null;}
+    currentFile=file;fileReady=false;printBtn.disabled=true;needsReupload=false;
+    const cat=getCategory(file.name);
+    fileIcon.className='file-icon '+cat;
+    fileIcon.textContent=getIconLabel(cat);
+    fileName.textContent=file.name;
+    fileMeta.textContent=fmtBytes(file.size)+' — Uploading...';
+    dropZone.style.display='none';
+    preview.style.display='flex';
+    printSec.style.display='block';
+    queueCard.style.display='none';
+    hideStatus();
+    setStep(2);
+
+    uploadFileAsync(file).then(function(){
+      fileMeta.textContent=fmtBytes(file.size)+' — Ready';
+      fileReady=true;
+      printBtn.disabled=false;
+      checkAgentStatus();
+    }).catch(function(err){
+      showStatus(err.message,'error');
+      reset();
+    });
+  }
+
+  function applyJobUpdate(job){
+    if(!job)return;
+    if(job.status==='queued'){
+      setControlsLocked(true);
+      hideStatus();
+      queueHint.style.display='none';
+      queueCard.style.display='block';
+      queueNum.textContent='#'+job.position;
+      if(job.position===1){
+        queueTitle.textContent='You are next in queue!';
+        queueSub.textContent='1 job is currently printing ahead of you on '+job.agentName+'. Your print will start automatically right after.';
+      }else{
+        const waitingAhead=job.position-1;
+        queueTitle.textContent='Queue Position #'+job.position;
+        queueSub.textContent=job.aheadCount+' jobs ahead of you (1 printing, '+waitingAhead+' waiting) on '+job.agentName+'.';
+      }
+      queueFile.textContent='File: '+job.originalName+' ('+job.copies+(job.copies===1?' copy':' copies')+', '+(job.color?'Colour':'B&W')+')';
+      cancelBtn.style.display='flex';
+      cancelBtn.disabled=false;
+      cancelBtnText.textContent='Leave Queue / Cancel';
+      setStep(3);
+      return;
+    }
+
+    if(job.status==='printing'){
+      setControlsLocked(true);
+      queueCard.style.display='none';
+      queueHint.style.display='none';
+      showStatus('Printing now on '+job.agentName+' ('+job.originalName+')...','loading');
+      cancelBtn.style.display='flex';
+      cancelBtn.disabled=false;
+      cancelBtnText.textContent='Cancel Print Job';
+      setStep(3);
+      return;
+    }
+
+    // Terminal states: completed, failed, canceled
+    stopJobPolling();
+    activeJobId=null;
+    try{sessionStorage.removeItem(STORAGE_KEY);}catch(_){}
+    queueCard.style.display='none';
+    cancelBtn.style.display='none';
+    cancelBtn.disabled=false;
+    setControlsLocked(false);
+
+    if(job.status==='completed'){
+      showStatus(job.message||'Your file has been printed!','success');
+      s1.className='step done';s2.className='step done';s3.className='step done';
+      resetTimer=setTimeout(reset,8000);
+    }else{
+      needsReupload=true;
+      window._uploadedFileId=null;
+      showStatus(job.message||'Print did not complete.','error');
+      setStep(2);
+      printBtn.disabled=!currentFile;
+      checkAgentStatus();
+    }
+  }
+
+  function startTrackingJob(job){
+    activeJobId=job.fileId;
+    currentFileId=job.fileId;
+    try{sessionStorage.setItem(STORAGE_KEY,job.fileId);}catch(_){}
+    if(socket)socket.emit('job:subscribe',{fileId:job.fileId});
+    applyJobUpdate(job);
+
+    stopJobPolling();
+    jobPollTimer=setInterval(async function(){
+      if(!activeJobId)return stopJobPolling();
+      try{
+        const r=await fetch('/api/job/'+encodeURIComponent(activeJobId));
+        if(r.status===404){
+          stopJobPolling();
+          activeJobId=null;
+          try{sessionStorage.removeItem(STORAGE_KEY);}catch(_){}
+          return;
+        }
+        const d=await r.json();
+        if(d&&d.success)applyJobUpdate(d);
+      }catch(_){}
+    },2000);
+  }
+
+  // Restore active queued/printing job if user refreshed browser
+  (async function restoreActiveJob(){
+    let savedId=null;
+    try{savedId=sessionStorage.getItem(STORAGE_KEY);}catch(_){}
+    if(!savedId)return;
+    try{
+      const r=await fetch('/api/job/'+encodeURIComponent(savedId));
+      if(!r.ok){
+        try{sessionStorage.removeItem(STORAGE_KEY);}catch(_){}
+        return;
+      }
+      const job=await r.json();
+      if(job&&job.success&&(job.status==='queued'||job.status==='printing')){
+        dropZone.style.display='none';
+        preview.style.display='flex';
+        const cat=getCategory(job.originalName);
+        fileIcon.className='file-icon '+cat;
+        fileIcon.textContent=getIconLabel(cat);
+        fileName.textContent=job.originalName;
+        fileMeta.textContent='Active job restored';
+        printSec.style.display='block';
+        copiesIn.value=job.copies||1;
+        startTrackingJob(job);
+      }else{
+        try{sessionStorage.removeItem(STORAGE_KEY);}catch(_){}
+      }
+    }catch(_){}
+  })();
+
   dropZone.addEventListener('click',()=>fileInput.click());
   dropZone.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' ')fileInput.click();});
   dropZone.addEventListener('dragover',e=>{e.preventDefault();dropZone.classList.add('over');});
@@ -446,10 +1028,72 @@ const HTML = `<!DOCTYPE html>
   dropZone.addEventListener('drop',e=>{e.preventDefault();dropZone.classList.remove('over');const f=e.dataTransfer.files[0];if(f)handleFile(f);});
   fileInput.addEventListener('change',e=>{const f=e.target.files[0];if(f)handleFile(f);e.target.value='';});
   rmBtn.addEventListener('click',reset);
-  printBtn.addEventListener('click',async function(){if(!fileReady||!window._uploadedFileId)return;printBtn.disabled=true;cancelBtn.style.display='flex';showStatus('Sending to printer...','loading');setStep(3);try{const urlParams = new URLSearchParams(window.location.search); const shopId = urlParams.get('shop') || '';
-const reqBody = {fileId:window._uploadedFileId,originalName:currentFile.name,copies:parseInt(copiesIn.value)||1,color:isColourSelected, shopId};
-const res=await fetch('/api/print-job',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(reqBody)});const data=await res.json();cancelBtn.style.display='none';if(data.success){showStatus(data.message||'Your file has been sent to the printer!','success');s1.className='step done';s2.className='step done';s3.className='step done';setTimeout(reset,8000);}else{throw new Error(data.error||'Unknown error');}}catch(err){cancelBtn.style.display='none';showStatus('Print error: '+err.message,'error');printBtn.disabled=false;setStep(2);}});
-  cancelBtn.addEventListener('click',async function(){if(!currentFileId)return;cancelBtn.disabled=true;showStatus('Canceling print job...','loading');try{const shopId=new URLSearchParams(window.location.search).get('shop')||'';const res=await fetch('/api/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({fileId:currentFileId,shopId})});const data=await res.json();showStatus(data.message||'Print job canceled.','error');}catch(e){showStatus('Cancel request failed: '+e.message,'error');}cancelBtn.style.display='none';cancelBtn.disabled=false;printBtn.disabled=false;setStep(2);});
+
+  printBtn.addEventListener('click',async function(){
+    if(activeJobId)return;
+    printBtn.disabled=true;
+    hideStatus();
+    showStatus('Submitting print job...','loading');
+    setStep(3);
+    try{
+      let fileIdToUse=window._uploadedFileId;
+      if((!fileIdToUse||needsReupload)&&currentFile){
+        showStatus('Re-uploading file...','loading');
+        fileIdToUse=await uploadFileAsync(currentFile);
+        fileReady=true;
+      }
+      if(!fileIdToUse)throw new Error('Please upload a file first.');
+
+      const reqBody={
+        fileId:fileIdToUse,
+        originalName:currentFile?currentFile.name:'document',
+        copies:parseInt(copiesIn.value)||1,
+        color:isColourSelected,
+        shopId:targetShop
+      };
+      const res=await fetch('/api/print-job',{
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify(reqBody)
+      });
+      const data=await res.json();
+      if(!data.success)throw new Error(data.error||'Unknown error');
+      startTrackingJob(data);
+    }catch(err){
+      showStatus('Print error: '+err.message,'error');
+      printBtn.disabled=false;
+      setStep(2);
+    }
+  });
+
+  cancelBtn.addEventListener('click',async function(){
+    const idToCancel=activeJobId||currentFileId;
+    if(!idToCancel)return;
+    cancelBtn.disabled=true;
+    showStatus('Canceling print job...','loading');
+    try{
+      const res=await fetch('/api/cancel',{
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({fileId:idToCancel,shopId:targetShop})
+      });
+      const data=await res.json();
+      if(data.removedFromQueue){
+        applyJobUpdate({
+          fileId:idToCancel,
+          originalName:currentFile?currentFile.name:fileName.textContent,
+          status:'canceled',
+          message:data.message||'Removed from print queue.'
+        });
+      }else if(!data.success){
+        showStatus(data.message||'Could not cancel print job.','error');
+        cancelBtn.disabled=false;
+      }
+    }catch(e){
+      showStatus('Cancel request failed: '+e.message,'error');
+      cancelBtn.disabled=false;
+    }
+  });
 })();
 </script>
 </body>

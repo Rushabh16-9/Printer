@@ -41,8 +41,110 @@ const upload = multer({
   limits: { fileSize: 100 * 1024 * 1024 }, // 100MB
 });
 
-// Track connected agents
+// Track connected agents & per-agent print queues
 const connectedAgents = new Map(); // socketId -> { id, name, socketId }
+const agentQueues = new Map(); // agentSocketId -> { activeJob, queue: [] }
+
+function getQueueState(agentSocketId) {
+  let state = agentQueues.get(agentSocketId);
+  if (!state) {
+    state = { activeJob: null, queue: [] };
+    agentQueues.set(agentSocketId, state);
+  }
+  return state;
+}
+
+function getAgentList() {
+  return Array.from(connectedAgents.values()).map(({ id, name, socketId }) => {
+    const q = getQueueState(socketId);
+    return {
+      id,
+      name,
+      socketId,
+      isBusy: Boolean(q.activeJob),
+      queueLength: q.queue.length,
+    };
+  });
+}
+
+function emitQueuePositions(agentSocketId) {
+  const q = getQueueState(agentSocketId);
+  const agent = connectedAgents.get(agentSocketId);
+  const agentName = agent ? agent.name : "Printer";
+
+  q.queue.forEach((job, idx) => {
+    io.to(job.requestSocketId).emit("print:queue:update", {
+      fileId: job.fileId,
+      originalName: job.originalName,
+      agentName,
+      status: "queued",
+      position: idx + 1,
+      aheadCount: (q.activeJob ? 1 : 0) + idx,
+      queueLength: q.queue.length,
+    });
+  });
+
+  io.emit("agents:update", { agents: getAgentList() });
+}
+
+function processAgentQueue(agentSocketId) {
+  const q = getQueueState(agentSocketId);
+  if (q.activeJob) return;
+
+  const agent = connectedAgents.get(agentSocketId);
+  if (!agent) {
+    while (q.queue.length > 0) {
+      const lost = q.queue.shift();
+      io.to(lost.requestSocketId).emit("print:error", {
+        message: "Agent disconnected before your print could start.",
+      });
+    }
+    return;
+  }
+
+  while (q.queue.length > 0) {
+    const job = q.queue.shift();
+    const filePath = path.join(UPLOADS_DIR, job.fileId);
+    if (!fs.existsSync(filePath)) {
+      io.to(job.requestSocketId).emit("print:error", {
+        message: "File not found on server.",
+      });
+      continue;
+    }
+
+    const fileBuffer = fs.readFileSync(filePath);
+    const fileBase64 = fileBuffer.toString("base64");
+    q.activeJob = job;
+
+    console.log(
+      `[PRINT] Routing "${job.originalName}" to agent "${agent.name}" (${agentSocketId})`
+    );
+
+    io.to(job.requestSocketId).emit("print:queued", {
+      fileId: job.fileId,
+      agentName: agent.name,
+      originalName: job.originalName,
+      status: "printing",
+      position: 0,
+      aheadCount: 0,
+      queueLength: q.queue.length,
+    });
+
+    io.to(agentSocketId).emit("print:execute", {
+      fileId: job.fileId,
+      originalName: job.originalName,
+      fileBase64,
+      copies: job.copies,
+      color: job.color,
+      requestSocketId: job.requestSocketId,
+    });
+
+    emitQueuePositions(agentSocketId);
+    return;
+  }
+
+  emitQueuePositions(agentSocketId);
+}
 
 // ─── REST ENDPOINTS ────────────────────────────────────────────────────────
 
@@ -70,10 +172,7 @@ app.post("/upload", upload.single("file"), (req, res) => {
 
 // Get list of connected agents (for polling fallback)
 app.get("/agents", (req, res) => {
-  const agents = Array.from(connectedAgents.values()).map(
-    ({ id, name, socketId }) => ({ id, name, socketId })
-  );
-  res.json({ agents });
+  res.json({ agents: getAgentList() });
 });
 
 // ─── SOCKET.IO ─────────────────────────────────────────────────────────────
@@ -92,11 +191,7 @@ io.on("connection", (socket) => {
     console.log(`[AGENT] Registered: ${agent.name} (${agent.id})`);
 
     // Broadcast updated agent list to all web clients
-    io.emit("agents:update", {
-      agents: Array.from(connectedAgents.values()).map(
-        ({ id, name, socketId }) => ({ id, name, socketId })
-      ),
-    });
+    io.emit("agents:update", { agents: getAgentList() });
 
     // Acknowledge registration
     socket.emit("agent:registered", { agentId: agent.id });
@@ -104,11 +199,7 @@ io.on("connection", (socket) => {
 
   // ── Web client requests agent list ──
   socket.on("agents:list", () => {
-    socket.emit("agents:update", {
-      agents: Array.from(connectedAgents.values()).map(
-        ({ id, name, socketId }) => ({ id, name, socketId })
-      ),
-    });
+    socket.emit("agents:update", { agents: getAgentList() });
   });
 
   // ── Print request from web client ──
@@ -128,29 +219,48 @@ io.on("connection", (socket) => {
       return;
     }
 
-    // Read file and send to agent
-    const fileBuffer = fs.readFileSync(filePath);
-    const fileBase64 = fileBuffer.toString("base64");
-
-    console.log(
-      `[PRINT] Routing "${originalName}" to agent "${agent.name}" (${agentSocketId})`
-    );
-
-    // Notify the web client that we're sending to agent
-    socket.emit("print:queued", {
-      agentName: agent.name,
-      originalName,
-    });
-
-    // Send to target agent
-    io.to(agentSocketId).emit("print:execute", {
+    const q = getQueueState(agentSocketId);
+    const job = {
       fileId,
       originalName,
-      fileBase64,
       copies,
       color,
-      requestSocketId: socket.id, // so agent can reply to the right client
-    });
+      requestSocketId: socket.id,
+    };
+    q.queue.push(job);
+
+    if (q.activeJob) {
+      console.log(
+        `[QUEUE] "${originalName}" added for "${agent.name}" at position #${q.queue.length}`
+      );
+      emitQueuePositions(agentSocketId);
+    } else {
+      processAgentQueue(agentSocketId);
+    }
+  });
+
+  // ── Client cancels a queued job ──
+  socket.on("print:cancel:queued", (data) => {
+    const { fileId } = data || {};
+    if (!fileId) return;
+    for (const [agentSocketId, q] of agentQueues.entries()) {
+      const idx = q.queue.findIndex(
+        (j) => j.fileId === fileId && j.requestSocketId === socket.id
+      );
+      if (idx !== -1) {
+        const [removed] = q.queue.splice(idx, 1);
+        const filePath = path.join(UPLOADS_DIR, removed.fileId);
+        if (fs.existsSync(filePath)) {
+          try { fs.unlinkSync(filePath); } catch (_) {}
+        }
+        socket.emit("print:queue:canceled", {
+          fileId,
+          message: "Removed from print queue.",
+        });
+        emitQueuePositions(agentSocketId);
+        return;
+      }
+    }
   });
 
   // ── Agent reports print result ──
@@ -159,6 +269,11 @@ io.on("connection", (socket) => {
     console.log(
       `[RESULT] Print "${originalName}": ${success ? "SUCCESS" : "FAILED"} — ${message}`
     );
+
+    const q = getQueueState(socket.id);
+    if (q.activeJob && (!data.fileId || q.activeJob.fileId === data.fileId)) {
+      q.activeJob = null;
+    }
 
     // Relay result back to the web client that requested the print
     io.to(requestSocketId).emit(success ? "print:success" : "print:error", {
@@ -174,6 +289,9 @@ io.on("connection", (socket) => {
         console.log(`[CLEANUP] Deleted ${data.fileId}`);
       }
     }
+
+    // Advance queue to the next waiting job
+    processAgentQueue(socket.id);
   });
 
   // ── Disconnect ──
@@ -183,14 +301,35 @@ io.on("connection", (socket) => {
       console.log(`[AGENT] Disconnected: ${agent.name}`);
       connectedAgents.delete(socket.id);
 
+      const q = agentQueues.get(socket.id);
+      if (q) {
+        if (q.activeJob) {
+          io.to(q.activeJob.requestSocketId).emit("print:error", {
+            message: "Printer agent disconnected while printing.",
+          });
+          q.activeJob = null;
+        }
+        while (q.queue.length > 0) {
+          const lost = q.queue.shift();
+          io.to(lost.requestSocketId).emit("print:error", {
+            message: "Printer agent disconnected before your turn.",
+          });
+        }
+        agentQueues.delete(socket.id);
+      }
+
       // Broadcast updated list
-      io.emit("agents:update", {
-        agents: Array.from(connectedAgents.values()).map(
-          ({ id, name, socketId }) => ({ id, name, socketId })
-        ),
-      });
+      io.emit("agents:update", { agents: getAgentList() });
     } else {
       console.log(`[SOCKET] Client disconnected: ${socket.id}`);
+      // Remove any queued jobs owned by disconnected web client
+      for (const [agentSocketId, q] of agentQueues.entries()) {
+        const before = q.queue.length;
+        q.queue = q.queue.filter((j) => j.requestSocketId !== socket.id);
+        if (q.queue.length !== before) {
+          emitQueuePositions(agentSocketId);
+        }
+      }
     }
   });
 });
