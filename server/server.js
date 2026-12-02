@@ -165,11 +165,11 @@ function processNextJob(agentId) {
         finalizeActiveJob(
           agentId,
           "failed",
-          "Print agent timed out (5 min). Check the agent is running."
+          "Print agent timed out (15 min). Check the printer and agent."
         );
         processNextJob(agentId);
       }
-    }, 5 * 60 * 1000);
+    }, 15 * 60 * 1000);
 
     agentSocket.emit("print:execute", {
       fileId: nextJob.fileId,

@@ -175,41 +175,78 @@ function getMimeCandidates(ext) {
 }
 
 /**
- * Query the printer for supported document formats via IPP Get-Printer-Attributes.
+ * Query the printer for capabilities via IPP Get-Printer-Attributes.
  * Cached per PRINTER_URL for fast subsequent jobs. Times out after 8s.
  */
-function getSupportedFormats(printer) {
+function getPrinterCapabilities(printer) {
   if (supportedFormatsCache.has(PRINTER_URL)) {
     return Promise.resolve(supportedFormatsCache.get(PRINTER_URL));
   }
+  const fallback = { formats: [], colorModes: [], qualities: [], mediaTypes: [] };
   return new Promise((resolve) => {
     let settled = false;
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      resolve([]);
+      resolve(fallback);
     }, 8000);
 
     printer.execute('Get-Printer-Attributes', {
       'operation-attributes-tag': {
         'requesting-user-name': 'PrintScan',
-        'requested-attributes': ['document-format-supported'],
+        'requested-attributes': [
+          'document-format-supported',
+          'print-color-mode-supported',
+          'print-quality-supported',
+          'media-type-supported',
+        ],
       },
     }, (err, res) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (err || !res) return resolve([]);
+      if (err || !res) return resolve(fallback);
       try {
-        const attrs = res['printer-attributes-tag'];
-        const fmts = attrs && attrs['document-format-supported'];
-        if (!fmts) return resolve([]);
-        const list = Array.isArray(fmts) ? fmts : [fmts];
-        supportedFormatsCache.set(PRINTER_URL, list);
-        resolve(list);
-      } catch (_) { resolve([]); }
+        const attrs = res['printer-attributes-tag'] || {};
+        const toArr = (v) => (v == null ? [] : Array.isArray(v) ? v : [v]);
+        const caps = {
+          formats: toArr(attrs['document-format-supported']),
+          colorModes: toArr(attrs['print-color-mode-supported']),
+          qualities: toArr(attrs['print-quality-supported']),
+          mediaTypes: toArr(attrs['media-type-supported']),
+        };
+        if (caps.formats.length || caps.colorModes.length) {
+          supportedFormatsCache.set(PRINTER_URL, caps);
+        }
+        resolve(caps);
+      } catch (_) { resolve(fallback); }
     });
   });
+}
+
+function buildJobAttributes(caps, copies, isColor, minimal) {
+  const attrs = {
+    'copies': Math.min(parseInt(copies) || 1, 20),
+  };
+
+  if (isColor) {
+    attrs['print-color-mode'] = caps.colorModes.includes('color') ? 'color' : 'color';
+  } else {
+    const bwCandidates = ['monochrome', 'auto-monochrome', 'process-monochrome', 'bi-level'];
+    const matchedBw = bwCandidates.find((m) => caps.colorModes.includes(m));
+    attrs['print-color-mode'] = matchedBw || 'monochrome';
+  }
+
+  if (!minimal) {
+    // Setting plain paper + normal quality prevents HP inkjets from entering slow 5-min CMY photo mode
+    if (caps.qualities.includes(4) || caps.qualities.includes('normal')) {
+      attrs['print-quality'] = 4;
+    }
+    if (caps.mediaTypes.includes('stationery')) {
+      attrs['media-type'] = 'stationery';
+    }
+  }
+  return attrs;
 }
 
 /**
@@ -217,8 +254,10 @@ function getSupportedFormats(printer) {
  * Retries on server-error-busy (printer busy with previous job).
  * Returns { docFormat, jobId } on acceptance.
  */
-function ippSubmitJob(printer, data, name, docFormat, copies, isColor, retriesLeft) {
+function ippSubmitJob(printer, data, name, docFormat, copies, isColor, caps, retriesLeft, minimalAttrs) {
   if (retriesLeft === undefined) retriesLeft = 10;
+  const jobAttrsTag = buildJobAttributes(caps, copies, isColor, minimalAttrs);
+
   return new Promise((resolve, reject) => {
     let settled = false;
     const timer = setTimeout(() => {
@@ -227,17 +266,14 @@ function ippSubmitJob(printer, data, name, docFormat, copies, isColor, retriesLe
       reject(new Error('Printer did not respond to Print-Job within 45s.'));
     }, 45000);
 
-    log('   Sending ' + (data.length / 1024).toFixed(0) + ' KB as ' + docFormat + '...');
+    log('   Sending ' + (data.length / 1024).toFixed(0) + ' KB as ' + docFormat + ' (' + jobAttrsTag['print-color-mode'] + (jobAttrsTag['media-type'] ? ', ' + jobAttrsTag['media-type'] : '') + ')...');
     printer.execute('Print-Job', {
       'operation-attributes-tag': {
         'requesting-user-name': 'PrintScan',
         'job-name': name,
         'document-format': docFormat,
       },
-      'job-attributes-tag': {
-        'copies': Math.min(parseInt(copies) || 1, 20),
-        'print-color-mode': isColor ? 'color' : 'monochrome',
-      },
+      'job-attributes-tag': jobAttrsTag,
       data,
     }, (err, res) => {
       if (settled) return;
@@ -249,12 +285,18 @@ function ippSubmitJob(printer, data, name, docFormat, copies, isColor, retriesLe
         if (retriesLeft > 0) {
           log('   Printer busy — retrying in 2s (' + retriesLeft + ' left)...');
           setTimeout(() => {
-            ippSubmitJob(printer, data, name, docFormat, copies, isColor, retriesLeft - 1)
+            ippSubmitJob(printer, data, name, docFormat, copies, isColor, caps, retriesLeft - 1, minimalAttrs)
               .then(resolve).catch(reject);
           }, 2000);
         } else {
           reject(new Error('Printer stayed busy after all retries. Try again in a moment.'));
         }
+        return;
+      }
+      if (!minimalAttrs && code === 'client-error-attributes-or-values-not-supported') {
+        log('   Printer rejected optional job attributes — retrying with minimal attributes...');
+        ippSubmitJob(printer, data, name, docFormat, copies, isColor, caps, retriesLeft, true)
+          .then(resolve).catch(reject);
         return;
       }
       if (code && !code.startsWith('successful'))
@@ -268,15 +310,15 @@ function ippSubmitJob(printer, data, name, docFormat, copies, isColor, retriesLe
 
 /**
  * Poll Get-Job-Attributes until the job reaches a terminal state.
+ * Waits up to 15 minutes so slow colour / multi-page prints finish cleanly.
  * job-state values: 3=pending 4=pending-held 5=processing 6=processing-stopped
  *                   7=canceled 8=aborted 9=completed
  */
 function waitForJobCompletion(printer, jobId, fileId, expectedCopies) {
-  const MAX_MS         = 5 * 60 * 1000; // 5 min hard cap
-  const POLL_MS        = 1000;
-  const STUCK_PROC_MS  = Math.min(20000 * Math.max(expectedCopies || 1, 1), 60000);
-  const start          = Date.now();
-  let processingStart  = null;
+  const MAX_MS  = 15 * 60 * 1000; // 15 min max for slow colour / multi-page printers
+  const POLL_MS = 2000;
+  const start   = Date.now();
+  let lastLogAt = 0;
 
   return new Promise((resolve, reject) => {
     function poll() {
@@ -284,7 +326,7 @@ function waitForJobCompletion(printer, jobId, fileId, expectedCopies) {
       if (job && job.canceled) return reject(new Error('Print job canceled by user'));
 
       if (Date.now() - start > MAX_MS)
-        return reject(new Error('Timed out waiting for print job to finish'));
+        return reject(new Error('Timed out waiting for print job to finish (15 min)'));
 
       printer.execute('Get-Job-Attributes', {
         'operation-attributes-tag': {
@@ -313,17 +355,10 @@ function waitForJobCompletion(printer, jobId, fileId, expectedCopies) {
           return resolve();
         }
 
-        if (state === 5 && !hasHardwareHold) {
-          if (!processingStart) processingStart = Date.now();
-          if (Date.now() - processingStart >= STUCK_PROC_MS) {
-            log('   Job #' + jobId + ' remained in processing for ' + Math.round(STUCK_PROC_MS / 1000) + 's with no errors — marking printed.');
-            return resolve();
-          }
-        } else {
-          processingStart = null;
+        if (Date.now() - lastLogAt >= 5000) {
+          lastLogAt = Date.now();
+          log('   Job #' + jobId + ' state=' + (state || '?') + (reasons ? ' (' + reasons + ')' : '') + ' — waiting...');
         }
-
-        log('   Job #' + jobId + ' state=' + (state || '?') + (reasons ? ' (' + reasons + ')' : '') + ' — waiting...');
         setTimeout(poll, POLL_MS);
       });
     }
@@ -335,8 +370,8 @@ function waitForJobCompletion(printer, jobId, fileId, expectedCopies) {
  * Submit a print job and wait until it is truly completed on the printer.
  * Reports success only after all pages have physically printed.
  */
-async function ippPrint(printer, data, name, docFormat, copies, isColor, fileId) {
-  const { jobId } = await ippSubmitJob(printer, data, name, docFormat, copies, isColor);
+async function ippPrint(printer, data, name, docFormat, copies, isColor, fileId, caps) {
+  const { jobId } = await ippSubmitJob(printer, data, name, docFormat, copies, isColor, caps);
   if (jobId) {
     if (fileId) activeIppJobs.set(fileId, { printer, jobId, canceled: false });
     log('   Job #' + jobId + ' accepted — waiting for completion...');
@@ -360,8 +395,11 @@ async function printWifi(buf, name, copies, isColor, fileId) {
   let ext = path.extname(name).toLowerCase();
   const printer = ipp.Printer(PRINTER_URL);
 
-  const supported = await getSupportedFormats(printer);
+  const caps = await getPrinterCapabilities(printer);
+  const supported = caps.formats;
   log('   Printer supports: ' + (supported.join(', ') || '(unknown)'));
+  if (caps.colorModes.length) log('   Color modes: ' + caps.colorModes.join(', '));
+  if (caps.mediaTypes.length) log('   Media types: ' + caps.mediaTypes.slice(0, 6).join(', '));
 
   // PDF but printer doesn't support application/pdf -> convert pages to JPEG
   if (ext === '.pdf' && !supported.includes('application/pdf') && supported.includes('image/jpeg')) {
@@ -370,7 +408,7 @@ async function printWifi(buf, name, copies, isColor, fileId) {
     log('   Converted ' + pages.length + ' page(s). Printing...');
     for (let i = 0; i < pages.length; i++) {
       log('   Printing page ' + (i + 1) + '/' + pages.length + '...');
-      await ippPrint(printer, pages[i], name + '_p' + (i + 1), 'image/jpeg', copies, isColor, fileId);
+      await ippPrint(printer, pages[i], name + '_p' + (i + 1), 'image/jpeg', copies, isColor, fileId, caps);
     }
     return 'Printed ' + pages.length + ' page(s) (' + (isColor ? 'Colour' : 'B&W') + ')';
   }
@@ -398,7 +436,7 @@ async function printWifi(buf, name, copies, isColor, fileId) {
     }
     log('   Trying document-format: ' + fmt);
     try {
-      const usedFmt = await ippPrint(printer, data, name, fmt, copies, isColor, fileId);
+      await ippPrint(printer, data, name, fmt, copies, isColor, fileId, caps);
       return 'Printed (' + (isColor ? 'Colour' : 'B&W') + ')';
     } catch (err) {
       const msg = err.message || '';
